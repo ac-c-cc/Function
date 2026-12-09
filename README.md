@@ -19,11 +19,16 @@ localhost HTTP（主通道）
 
 - 只监听 `127.0.0.1`；
 - 所有请求需要 bearer token；
+- 会话索引来自后台持久化元数据（`~/.dsh/sessions/**` 与 `meta.json` 标题），**不使用 TUI 屏幕作为检索源**；
 - 支持会话扫描、模糊解析、状态查询、文本查询；
 - `prompt` 以 `draft` / `queue` 模式写入本地队列文件；
 - `submit` 模式暂时拒绝，等待 dsh-tui delivery driver；
 - `delete_session` 目前只支持 `dryRun`，真实 trash / purge 全部拒绝；
 - 所有请求写入 inbox/outbox/audit，可按幂等键查询终态。
+
+> 2026-12-09 更新：屏幕模糊搜索实测不可行（滚动尾部，历史召回 1/10），
+> `/resolve` 已改为后台多字段加权索引。详见
+> [会话归档](docs/session-archive-2026-12-09.md)。
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
 
@@ -64,33 +69,19 @@ python -m function_bridge.client health
 python -m function_bridge.client sessions
 ```
 
-解析会话名：
+解析会话名（`resolve` / `query` 支持 `--limit`）：
 
 ```bash
-python -m function_bridge.client resolve "下载" --wait
+python -m function_bridge.client resolve "会话删除" --limit 5
+python -m function_bridge.client resolve "下载" --workspace function --limit 5
 ```
 
-查询状态：
+查询状态、文本查询、放入队列、删除预览（`--wait` 只用于 `/request` 类命令）：
 
 ```bash
 python -m function_bridge.client status <session-id> --wait
-```
-
-文本查询：
-
-```bash
-python -m function_bridge.client query "下载" --wait
-```
-
-把提示词放入目标会话队列：
-
-```bash
+python -m function_bridge.client query "下载" --limit 5 --wait
 python -m function_bridge.client prompt <session-id> "下载 xxx 到 yyy" --mode draft --wait
-```
-
-删除预览：
-
-```bash
 python -m function_bridge.client delete-dry-run <session-id> --wait
 ```
 
@@ -107,8 +98,21 @@ POST /request
 `/resolve` 请求体：
 
 ```json
-{"query":"下载","workspace":null}
+{"query":"下载","workspace":null,"limit":10}
 ```
+
+响应关键字段：
+
+```text
+query, candidates[], ambiguous, count, returned, topGap,
+minScore, source, reason
+candidates[]: sessionId, slug, workspace, title, score,
+              matchReason, scoreBreakdown
+```
+
+`reason` 取值：`empty_query` / `session_id_exact` / `weighted_fields`。
+只有 `session_id_exact` 返回单一候选，可用于自动投递；其余为候选列表，
+必须由调用方人工选定后再发。
 
 `/request` 使用统一信封：
 
@@ -185,3 +189,4 @@ POST /request
 
 - [Orca 正确沟通方式](docs/orca-communication.md)
 - [跨 Agent 交换设计结论](docs/cross-agent-design.md)
+- [2026-12-09 会话归档（仅限此次搭建）](docs/session-archive-2026-12-09.md)

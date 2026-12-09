@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .function-bridge/
 .venv/
+# transient screen probes (TUI tails, may contain session content)
+_screen_probe*.json
+*.screen.json

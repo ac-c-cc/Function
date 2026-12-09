@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +28,54 @@ from urllib.parse import parse_qs, urlparse
 
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status"}
+
+# --- Backend fuzzy resolution -------------------------------------------------
+# Lessons from the 2026-12-09 screen probe (see docs/session-archive-2026-12-09.md):
+# a TUI screen is a rolling tail, so it cannot be a routing index (1/10 recall on
+# session history), and cross-field token stitching produced a false positive.
+# Therefore: score each indexed field INDEPENDENTLY, require literal/token evidence
+# inside a single field, and never let a bare sequence ratio pass the threshold.
+FIELD_WEIGHTS = {"sessionId": 1.0, "title": 0.95, "slug": 0.80, "workspace": 0.70}
+MIN_SCORE = 0.55          # below this a candidate is noise, not a match
+AMBIGUITY_GAP = 0.08      # top1 - top2 smaller than this => human must choose
+DEFAULT_LIMIT = 10
+TOKEN_SPLIT = re.compile(r"[\s/\\._\-:]+")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+BOX_RE = re.compile(r"[│┌┐└┘─╭╮╰╯▴▾━⌸⛶❯⚓●▐░▒▓]+")
+
+
+def normalize(value: str) -> str:
+    """Fold fullwidth forms, path separators, box art and whitespace."""
+    text = ANSI_RE.sub(" ", str(value))
+    text = unicodedata.normalize("NFKC", text)
+    text = BOX_RE.sub(" ", text)
+    text = text.replace("\\", "/")
+    text = re.sub(r"\s*\n\s*", " ", text)   # rejoin TUI-wrapped lines
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def score_field(query: str, value: str) -> float:
+    """Similarity of one query against ONE indexed field (never stitched)."""
+    q, v = normalize(query), normalize(value)
+    if not q or not v:
+        return 0.0
+    if q == v:
+        return 1.0
+    if q in v:
+        # literal substring; earlier position and tighter coverage score higher
+        position = v.find(q) / max(len(v), 1)
+        coverage = len(q) / max(len(v), 1)
+        return round(0.78 + 0.15 * (1 - position) + 0.07 * min(coverage, 1.0), 4)
+    q_tokens = [tok for tok in TOKEN_SPLIT.split(q) if len(tok) > 1]
+    if q_tokens:
+        v_tokens = [tok for tok in TOKEN_SPLIT.split(v) if tok]
+        covered = sum(1 for tok in q_tokens if tok in v_tokens or any(tok in item for item in v_tokens))
+        ratio = covered / len(q_tokens)
+        if ratio >= 0.6:
+            return round(0.35 + 0.30 * ratio, 4)   # 0.53 .. 0.65 max
+    # pure similarity is capped BELOW MIN_SCORE: it can break ties but never
+    # manufacture a candidate on its own (screen probe false-positive fix).
+    return round(min(difflib.SequenceMatcher(None, q, v[:400]).ratio(), 0.54), 4)
 
 
 def utc_now() -> str:
@@ -76,7 +125,7 @@ class Bridge:
                         "sessionId": session_dir.name,
                         "slug": slug_dir.name,
                         "workspace": self._slug_to_path(slug_dir.name),
-                        "title": None,
+                        "title": self._read_title(session_dir),
                         "createdAt": datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat().replace("+00:00", "Z"),
                         "dir": str(session_dir),
                         "source": "filesystem",
@@ -85,26 +134,101 @@ class Bridge:
         return out
 
     @staticmethod
+    def _read_title(session_dir: Path) -> str | None:
+        """Read a human title from backend metadata when present.
+
+        The screen is a rolling tail and cannot serve as an index, so any
+        searchable title must come from durable, on-disk session metadata.
+        """
+        candidates = ["meta.json", "manifest.json", "session.json", "metadata.json"]
+        candidates += sorted(p.name for p in session_dir.glob("*.meta.json"))
+        for name in candidates:
+            path = session_dir / name
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                for key in ("title", "sessionTitle", "name", "subject"):
+                    value = data.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+        return None
+
+    @staticmethod
     def _slug_to_path(slug: str) -> str:
         # DSH session slugs encode the workspace path. Keep this best-effort;
         # callers must supply workspaceSlug for exact routing.
         return slug.replace("__", "/")
 
-    def resolve(self, query: str, workspace: str | None = None) -> dict[str, Any]:
+    def resolve(self, query: str, workspace: str | None = None, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
+        """Resolve a fuzzy name against durable backend session metadata.
+
+        Never uses the TUI screen as an index. An exact/prefix sessionId hit is
+        returned alone (the only auto-delivery key); everything else is a ranked
+        candidate list that the caller must confirm before sending.
+        """
+        raw = str(query or "").strip()
         rows = self.sessions()
         if workspace:
-            rows = [row for row in rows if workspace in row["workspace"] or workspace in row["slug"]]
-        needle = query.strip().lower()
+            needle_ws = normalize(workspace)
+            rows = [
+                row for row in rows
+                if needle_ws in normalize(row["workspace"]) or needle_ws in normalize(row["slug"])
+            ]
+        if not raw:
+            return {"query": raw, "candidates": [], "ambiguous": False, "count": 0,
+                    "returned": 0, "minScore": MIN_SCORE, "source": "filesystem",
+                    "reason": "empty_query"}
+
+        # 1) sessionId is the unique delivery key. Unique hit => safe to route.
+        id_needle = re.sub(r"^session-", "", normalize(raw))
+        if len(id_needle) >= 8 and re.fullmatch(r"[0-9a-f-]+", id_needle):
+            exact = [
+                row for row in rows
+                if re.sub(r"^session-", "", normalize(row["sessionId"])).startswith(id_needle)
+            ]
+            if len(exact) == 1:
+                hit = {**exact[0], "score": 1.0, "matchReason": "session_id_exact",
+                       "scoreBreakdown": {"sessionId": 1.0}}
+                return {"query": raw, "candidates": [hit], "ambiguous": False,
+                        "count": 1, "returned": 1, "topGap": 1.0,
+                        "minScore": MIN_SCORE, "source": "filesystem",
+                        "reason": "session_id_exact"}
+
+        # 2) Weighted per-field scoring; tokens are never stitched across fields.
         scored: list[dict[str, Any]] = []
         for row in rows:
-            haystack = " ".join([row["sessionId"], row["slug"], row["workspace"]]).lower()
-            exact = needle and needle in haystack
-            ratio = difflib.SequenceMatcher(None, needle, haystack[:2000]).ratio() if needle else 0.0
-            if exact or ratio >= 0.35:
-                scored.append({**row, "score": round(1.0 if exact else ratio, 4)})
-        scored.sort(key=lambda row: row["score"], reverse=True)
-        ambiguous = len(scored) > 1 and scored[0]["score"] - scored[1]["score"] < 0.05
-        return {"candidates": scored, "ambiguous": ambiguous, "count": len(scored)}
+            breakdown: dict[str, float] = {}
+            best_field, best_score = "", 0.0
+            for field, weight in FIELD_WEIGHTS.items():
+                value = row.get(field)
+                if not value:
+                    continue
+                value_score = score_field(raw, str(value)) * weight
+                breakdown[field] = round(value_score, 4)
+                if value_score > best_score:
+                    best_field, best_score = field, value_score
+            if best_score < MIN_SCORE:
+                continue
+            scored.append({
+                **row,
+                "score": round(best_score, 4),
+                "matchReason": f"{best_field}:{'literal' if breakdown[best_field] >= 0.78 else 'token'}",
+                "scoreBreakdown": breakdown,
+            })
+
+        scored.sort(key=lambda row: (-row["score"], row["sessionId"]))
+        top_gap = scored[0]["score"] - scored[1]["score"] if len(scored) > 1 else 1.0
+        strong = sum(1 for row in scored if row["score"] >= 0.90)
+        ambiguous = len(scored) > 1 and (top_gap < AMBIGUITY_GAP or strong > 1)
+        limited = scored[:max(1, min(limit, 100))]
+        return {"query": raw, "candidates": limited, "ambiguous": ambiguous,
+                "count": len(scored), "returned": len(limited),
+                "topGap": round(top_gap, 4), "minScore": MIN_SCORE,
+                "source": "filesystem", "reason": "weighted_fields"}
 
     def validate(self, req: Any) -> str | None:
         if not isinstance(req, dict):
@@ -161,8 +285,14 @@ class Bridge:
 
         if action_type == "query":
             query = action.get("query", {})
-            result = self.resolve(str(query.get("text", "")), query.get("workspace"))
-            return "done", {"candidates": result["candidates"], "ambiguous": result["ambiguous"]}
+            try:
+                query_limit = int(query.get("limit", DEFAULT_LIMIT))
+            except (TypeError, ValueError):
+                query_limit = DEFAULT_LIMIT
+            result = self.resolve(str(query.get("text", "")), query.get("workspace"), query_limit)
+            return "done", {"candidates": result["candidates"],
+                            "ambiguous": result["ambiguous"],
+                            "count": result["count"], "reason": result["reason"]}
 
         if action_type == "status":
             target = req["target"]
@@ -308,7 +438,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/resolve":
             body = self._json_body() or {}
-            result = self.bridge.resolve(str(body.get("query", "")), body.get("workspace"))
+            try:
+                limit = int(body.get("limit", DEFAULT_LIMIT))
+            except (TypeError, ValueError):
+                limit = DEFAULT_LIMIT
+            result = self.bridge.resolve(str(body.get("query", "")), body.get("workspace"), limit)
+            self.bridge._audit(
+                "resolve",
+                query=str(body.get("query", ""))[:200],
+                count=result["count"],
+                ambiguous=result["ambiguous"],
+                topScore=result["candidates"][0]["score"] if result["candidates"] else None,
+                reason=result["reason"],
+            )
             self._send(200, result)
             return
         if parsed.path == "/request":

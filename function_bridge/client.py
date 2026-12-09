@@ -70,10 +70,12 @@ def main() -> int:
     resolve = sub.add_parser("resolve")
     resolve.add_argument("query")
     resolve.add_argument("--workspace")
+    resolve.add_argument("--limit", type=int, default=10)
     status = sub.add_parser("status")
     status.add_argument("session_id")
     query = sub.add_parser("query")
     query.add_argument("text")
+    query.add_argument("--limit", type=int, default=10)
     prompt = sub.add_parser("prompt")
     prompt.add_argument("session_id")
     prompt.add_argument("text")
@@ -91,14 +93,15 @@ def main() -> int:
     elif args.command == "sessions":
         result = call(args.base, args.token, "GET", "/sessions")
     elif args.command == "resolve":
-        result = call(args.base, args.token, "POST", "/resolve", {"query": args.query, "workspace": args.workspace})
+        result = call(args.base, args.token, "POST", "/resolve",
+                      {"query": args.query, "workspace": args.workspace, "limit": args.limit})
     else:
         if args.command == "status":
             target = {"kind": "session", "sessionId": args.session_id}
             action = {"type": "status", "sessionId": args.session_id, "fields": ["state", "workspace", "title"]}
         elif args.command == "query":
             target = {"kind": "any", "query": args.text}
-            action = {"type": "query", "query": {"text": args.text, "scope": "workspace", "limit": 10}}
+            action = {"type": "query", "query": {"text": args.text, "scope": "workspace", "limit": args.limit}}
         elif args.command == "prompt":
             target = {"kind": "session", "sessionId": args.session_id}
             action = {"type": "prompt", "text": args.text, "mode": args.mode, "waitForIdle": True}

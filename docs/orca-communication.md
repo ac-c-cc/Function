@@ -115,7 +115,7 @@ orca terminal read --terminal <handle> --screen --json
 
 不要仅凭 warning 重复发送，否则可能提交两条相同请求。
 
-## 7. 长回复读取
+## 7. 长回复读取与屏幕检索边界
 
 `terminal read --screen` 只保留当前屏幕内容，长回答会被截断。
 
@@ -124,6 +124,18 @@ orca terminal read --terminal <handle> --screen --json
 - 让 agent 输出“压缩到 35 行以内”的最终摘要；
 - 或把关键问题拆成多轮；
 - 不要依赖 `--limit` 拉取已经滚出屏幕的旧终端内容。
+
+2026-12-09 实测（详见 `docs/session-archive-2026-12-09.md`）：
+
+- 屏幕可读，但只有 42 行尾部、归一化后约 2057 字符；
+- 对“当前可见帧”的 10 条查询命中 10/10；
+- 对“本次会话历史里确实出现过、但已滚出屏幕”的 10 条查询只命中 1/10，
+  且那 1 条还是 token 跨行拼接造成的假阳性；
+- TUI 折行会把 `humanApproved` 拆成 `humanAp` + `proved`，精确匹配失效。
+
+结论：**屏幕只能用来确认“刚才这条消息是否送达 / 当前模型是否在生成”，
+不能作为会话列表、历史或路由的检索源**。需要检索时走后台持久化索引
+（Function bridge 的 `/resolve`），不要拿屏幕文本做模糊匹配。
 
 ## 8. dsh 的 reasoning effort 配置
 
