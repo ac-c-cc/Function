@@ -35,13 +35,36 @@ ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status"}
 # session history), and cross-field token stitching produced a false positive.
 # Therefore: score each indexed field INDEPENDENTLY, require literal/token evidence
 # inside a single field, and never let a bare sequence ratio pass the threshold.
-FIELD_WEIGHTS = {"sessionId": 1.0, "title": 0.95, "slug": 0.80, "workspace": 0.70}
+#
+# v2 (2026-12-09, second pass): real DSH sessions have NO meta.json -- the durable
+# title lives in storages/session_projcache/sessions/<id>.json. Titles now come
+# from a multi-level backend source, and fuzzy evidence covers CJK omission and
+# Latin typos without ever manufacturing a candidate from pure similarity.
+FIELD_WEIGHTS = {
+    "sessionId": 1.0,
+    "title": 0.95,
+    "slugDecoded": 0.82,
+    "slug": 0.80,
+    "workspace": 0.70,
+}
 MIN_SCORE = 0.55          # below this a candidate is noise, not a match
 AMBIGUITY_GAP = 0.08      # top1 - top2 smaller than this => human must choose
 DEFAULT_LIMIT = 10
 TOKEN_SPLIT = re.compile(r"[\s/\\._\-:]+")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 BOX_RE = re.compile(r"[│┌┐└┘─╭╮╰╯▴▾━⌸⛶❯⚓●▐░▒▓]+")
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+SLUG_ESCAPE_RE = re.compile(r"~([0-9a-fA-F]{4})")
+CJK_MIN_CHARS = 3          # ignore 1-2 char CJK queries (too broad)
+CJK_COVERAGE_MIN = 0.85    # all query chars must appear in ONE field
+TOKEN_TYPO_RATIO = 0.86    # Latin token typo tolerance
+EVIDENCE_MAX = 0.72        # fuzzy evidence may pass MIN_SCORE, never outrank literal
+FIRST_PROMPT_MAX = 60      # truncate first prompt used as a fallback title
+
+try:
+    import zstandard as _zstd  # type: ignore  # optional: session-log title fallback
+except ImportError:  # pragma: no cover - depends on the host Python
+    _zstd = None
 
 
 def normalize(value: str) -> str:
@@ -54,8 +77,30 @@ def normalize(value: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
+def decode_slug(slug: str) -> str:
+    """DSH encodes non-ASCII path chars as ~<utf16 hex4> inside a --wrapped slug."""
+    def repl(match: re.Match[str]) -> str:
+        try:
+            return chr(int(match.group(1), 16))
+        except (ValueError, OverflowError):
+            return match.group(0)
+    return SLUG_ESCAPE_RE.sub(repl, slug).strip("-")
+
+
+def _cjk_chars(text: str) -> list[str]:
+    return [char for char in text if CJK_RE.match(char)]
+
+
 def score_field(query: str, value: str) -> float:
-    """Similarity of one query against ONE indexed field (never stitched)."""
+    """Similarity of one query against ONE indexed field (never stitched).
+
+    Evidence tiers, all confined to a single field:
+      1. exact / literal substring            -> 0.78 .. 1.00
+      2. ordered token coverage               -> 0.53 .. 0.65
+      3. Latin typo-tolerant token coverage  -> up to EVIDENCE_MAX
+      4. CJK char coverage (omitted words)   -> up to EVIDENCE_MAX
+      5. bare sequence ratio                 -> capped at 0.54 (below MIN_SCORE)
+    """
     q, v = normalize(query), normalize(value)
     if not q or not v:
         return 0.0
@@ -66,13 +111,43 @@ def score_field(query: str, value: str) -> float:
         position = v.find(q) / max(len(v), 1)
         coverage = len(q) / max(len(v), 1)
         return round(0.78 + 0.15 * (1 - position) + 0.07 * min(coverage, 1.0), 4)
+
     q_tokens = [tok for tok in TOKEN_SPLIT.split(q) if len(tok) > 1]
+    v_tokens = [tok for tok in TOKEN_SPLIT.split(v) if tok]
     if q_tokens:
-        v_tokens = [tok for tok in TOKEN_SPLIT.split(v) if tok]
         covered = sum(1 for tok in q_tokens if tok in v_tokens or any(tok in item for item in v_tokens))
         ratio = covered / len(q_tokens)
-        if ratio >= 0.6:
-            return round(0.35 + 0.30 * ratio, 4)   # 0.53 .. 0.65 max
+        token_score = round(0.35 + 0.30 * ratio, 4) if ratio >= 0.6 else 0.0
+
+        # Latin typos ("Functon bridge" -> "Function bridge"). Still one field.
+        # Do NOT return early on partial token coverage: a typo layer can be
+        # stronger, and the weighted score of a weak token hit can fall below
+        # MIN_SCORE after FIELD_WEIGHTS is applied (real bug found on DSH data).
+        def typo_hit(tok: str) -> bool:
+            if len(tok) < 4:
+                return False
+            return any(
+                abs(len(item) - len(tok)) <= 2
+                and difflib.SequenceMatcher(None, tok, item).ratio() >= TOKEN_TYPO_RATIO
+                for item in v_tokens
+            )
+
+        typo_ratio = sum(1 for tok in q_tokens if typo_hit(tok)) / len(q_tokens)
+        if typo_ratio >= 0.8:
+            token_score = max(token_score, round(min(0.55 + 0.17 * typo_ratio, EVIDENCE_MAX), 4))
+        if token_score > 0:
+            return token_score
+
+    # CJK omission / reordering ("删除咨询" -> "dsh-tui 会话删除机制咨询").
+    # No literal substring exists, but every query char is real evidence inside
+    # this same field. Requires >=3 CJK chars and >=85% single-field coverage.
+    q_cjk = _cjk_chars(q)
+    if len(q_cjk) >= CJK_MIN_CHARS:
+        v_cjk = set(_cjk_chars(v))
+        coverage = sum(1 for char in q_cjk if char in v_cjk) / len(q_cjk)
+        if coverage >= CJK_COVERAGE_MIN:
+            return round(min(0.55 + 0.17 * coverage, EVIDENCE_MAX), 4)
+
     # pure similarity is capped BELOW MIN_SCORE: it can break ties but never
     # manufacture a candidate on its own (screen probe false-positive fix).
     return round(min(difflib.SequenceMatcher(None, q, v[:400]).ratio(), 0.54), 4)
@@ -120,12 +195,20 @@ class Bridge:
                 if not has_log:
                     continue
                 stat = session_dir.stat()
+                projection = self._projection(session_dir.name)
+                title, title_source = self._read_title(session_dir, projection)
+                cwd = projection.get("cwd")
+                bare_id = re.sub(r"^session-", "", session_dir.name, flags=re.I)
                 out.append(
                     {
                         "sessionId": session_dir.name,
                         "slug": slug_dir.name,
-                        "workspace": self._slug_to_path(slug_dir.name),
-                        "title": self._read_title(session_dir),
+                        "slugDecoded": decode_slug(slug_dir.name),
+                        "workspace": cwd or self._slug_to_path(slug_dir.name),
+                        "cwd": cwd,
+                        "title": title,
+                        "titleSource": title_source,
+                        "displayTitle": title or f"untitled-{bare_id[:8]}",
                         "createdAt": datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat().replace("+00:00", "Z"),
                         "dir": str(session_dir),
                         "source": "filesystem",
@@ -133,13 +216,61 @@ class Bridge:
                 )
         return out
 
-    @staticmethod
-    def _read_title(session_dir: Path) -> str | None:
-        """Read a human title from backend metadata when present.
+    def _projection_dir(self) -> Path:
+        return self.dsh_home / "storages" / "session_projcache" / "sessions"
 
-        The screen is a rolling tail and cannot serve as an index, so any
-        searchable title must come from durable, on-disk session metadata.
+    def _projection(self, session_id: str) -> dict[str, Any]:
+        """Read the durable sessions-projection row (title / first prompt / cwd).
+
+        DSH writes one <sessionId>.json per session here. This is the primary
+        title source -- the TUI screen and the session directory are NOT.
         """
+        base = self._projection_dir()
+        names = [session_id]
+        bare = re.sub(r"^session-", "", session_id, flags=re.I)
+        if bare != session_id:
+            names.append(bare)
+        for name in names:
+            path = base / f"{name}.json"
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            record = data.get("record") or {}
+            rows = record.get("rows") or {}
+            ident = record.get("identity") or {}
+            title_val = (rows.get("title") or {}).get("val")
+            title_input = (rows.get("titleInput") or {}).get("val")
+            first = None
+            if isinstance(title_input, dict) and isinstance(title_input.get("first"), dict):
+                first = title_input["first"].get("text")
+            cwd = ident.get("cwd")
+            return {
+                "title": title_val.strip() if isinstance(title_val, str) and title_val.strip() else None,
+                "firstPrompt": first.strip() if isinstance(first, str) and first.strip() else None,
+                "cwd": cwd.strip() if isinstance(cwd, str) and cwd.strip() else None,
+            }
+        return {}
+
+    @staticmethod
+    def _read_title(session_dir: Path, projection: dict[str, Any]) -> tuple[str | None, str]:
+        """Multi-level durable title resolution (DSH guidance, 2026-12-09).
+
+        L1 projection rows.title | L2 rows.titleInput.first | L3 metadata cache
+        L4 decompressed session log (needs zstandard) | L5 missing.
+        Returns (title, source) so callers can audit where the value came from.
+        """
+        if projection.get("title"):
+            return projection["title"], "projection_title"
+        first = projection.get("firstPrompt")
+        if first:
+            compact = re.sub(r"\s+", " ", first).strip()
+            trimmed = compact[:FIRST_PROMPT_MAX]
+            suffix = "…" if len(compact) > FIRST_PROMPT_MAX else ""
+            return trimmed + suffix, "projection_first_prompt"
+
         candidates = ["meta.json", "manifest.json", "session.json", "metadata.json"]
         candidates += sorted(p.name for p in session_dir.glob("*.meta.json"))
         for name in candidates:
@@ -154,14 +285,46 @@ class Bridge:
                 for key in ("title", "sessionTitle", "name", "subject"):
                     value = data.get(key)
                     if isinstance(value, str) and value.strip():
-                        return value.strip()
+                        return value.strip(), "metadata_cache"
+
+        from_log = Bridge._title_from_log(session_dir)
+        if from_log:
+            return from_log, "session_log"
+        return None, "missing"
+
+    @staticmethod
+    def _title_from_log(session_dir: Path) -> str | None:
+        """Optional last resort: decompress the zstd session log for a title event."""
+        if _zstd is None:
+            return None
+        for path in sorted(session_dir.glob("session.*.jsonl*")):
+            try:
+                raw = path.read_bytes()
+                if raw[:4] == b"\x28\xb5\x2f\xfd":
+                    raw = _zstd.ZstdDecompressor().decompress(raw, max_output_size=8 * 1024 * 1024)
+                lines = raw.decode("utf-8", errors="ignore").splitlines()[-300:]
+                for line in reversed(lines):
+                    try:
+                        event = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    for key in ("title", "sessionTitle"):
+                        value = event.get(key)
+                        if isinstance(value, str) and value.strip():
+                            return value.strip()
+                    payload = event.get("val")
+                    if isinstance(payload, str) and event.get("type") in {"title", "session/title"} and payload.strip():
+                        return payload.strip()
+            except Exception:
+                continue
         return None
 
     @staticmethod
     def _slug_to_path(slug: str) -> str:
-        # DSH session slugs encode the workspace path. Keep this best-effort;
-        # callers must supply workspaceSlug for exact routing.
-        return slug.replace("__", "/")
+        # Best-effort decode for sessions without a projection cwd.
+        return decode_slug(slug).replace("__", "/")
 
     def resolve(self, query: str, workspace: str | None = None, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
         """Resolve a fuzzy name against durable backend session metadata.
@@ -262,8 +425,12 @@ class Bridge:
             if not rows:
                 return [], "not_found"
             if target.get("expectedTitle"):
-                # Titles are not always available from the filesystem fallback.
-                return rows, None
+                # v2: real projection titles are available, so this is no longer
+                # a placeholder -- verify it instead of blindly allowing delivery.
+                expected = str(target["expectedTitle"])
+                actual = rows[0].get("title")
+                if not actual or score_field(expected, str(actual)) < MIN_SCORE:
+                    return [], "conflict"
             if target.get("workspaceSlug") and target["workspaceSlug"] not in rows[0]["slug"]:
                 return [], "conflict"
             return rows, None
@@ -443,12 +610,15 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 limit = DEFAULT_LIMIT
             result = self.bridge.resolve(str(body.get("query", "")), body.get("workspace"), limit)
+            top = result["candidates"][0] if result["candidates"] else None
             self.bridge._audit(
                 "resolve",
                 query=str(body.get("query", ""))[:200],
                 count=result["count"],
                 ambiguous=result["ambiguous"],
-                topScore=result["candidates"][0]["score"] if result["candidates"] else None,
+                topScore=top["score"] if top else None,
+                topMatch=top["matchReason"] if top else None,
+                topTitleSource=top.get("titleSource") if top else None,
                 reason=result["reason"],
             )
             self._send(200, result)

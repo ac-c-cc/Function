@@ -277,7 +277,76 @@ resolve 唯一命中 score 0.8046 且审计 +1、sessionId 精确路由、
 鉴权 / 消息往返），文本**还没有真正进入 dsh-tui 输入框**。
 按 dsh 结论，这必须在 dsh-tui 进程内实现 submit driver，属于下一阶段。
 
-## 12. 范围外说明
+## 12. 第二轮后台模糊搜索优化（仅限此次搭建）
+
+### 12.1 触发与诊断
+
+承接第 11 节 dsh 给出的 title 来源指导，对后台 `/resolve` 做第二轮尝试。
+先探测真实 `~/.dsh`：
+
+- `sessions/<slug>/<sessionId>/` 里**只有** `session.v4.jsonl.zstd`，没有 `meta.json`
+  → 第 9 节列为未决的「若 DSH 实际不写 meta.json」被证实为真：v1 的 `title`
+  恒为 `null`，模糊检索实际只靠 id/slug/workspace。
+- 找到 `~/.dsh/storages/session_projcache/sessions/<sessionId>.json`（39 个），
+  含 `record.rows.title.val`、`record.rows.titleInput.val.first.text`、
+  `record.identity.cwd`；与 25 个会话目录一一对应（带 `session-` 前缀的目录
+  对应同名投影文件，不带前缀的也同名）。
+- Python 环境无 `zstandard`、无 zstd CLI，日志解压路径只能做成可选降级。
+
+### 12.2 改动（均在 `Function/function_bridge/server.py`）
+
+1. **title 多级来源**：L1 投影 `rows.title` → L2 `rows.titleInput.first`
+   （截断 60 字）→ L3 `meta.json` 等缓存（兼容旧 fixture）→ L4 zstd 日志
+   （可选，需 `zstandard`）→ L5 `title=null` + `displayTitle=untitled-<id前8>`。
+   返回 `titleSource` 供审计。
+2. **真实工作区**：`workspace` 改用 `identity.cwd`；slug 的 `~<hex4>` 中文转义
+   解码为 `slugDecoded`（`~65B0~5EFA…` → `新建文件夹`）并参与检索。
+3. **证据分层**（仍严格单字段）：字面子串 / token 覆盖 / 英文错字 token /
+   中文字符覆盖（≥3 个 CJK 字、单字段覆盖率 ≥0.85）/ 纯相似度封顶 0.54。
+   模糊证据上限 `EVIDENCE_MAX=0.72`，永不高于字面命中。
+4. **`expectedTitle` 真校验**：不再占位放行，不匹配返回 `conflict`。
+5. 权重加入 `slugDecoded 0.82`；审计增加 `topMatch` / `topTitleSource`。
+
+### 12.3 修掉的真实 bug
+
+真实数据上试 `Stage 1 plan creaton` 未命中：旧逻辑在「部分 token 覆盖」
+（2/3 → 0.55 未加权）时提前 `return`，乘 `title` 权重 0.95 后变成 0.5225，
+低于 `MIN_SCORE=0.55` 被丢弃，同时挡住了更强的错字层。
+改为 token 层与错字层取 `max` 后再返回。
+
+### 12.4 量化验证
+
+真实 `~/.dsh`（25 个会话），控制变量对比（v1 模拟 = 移除投影索引，
+保留其余 v2 改动，因此差异纯粹来自「是否有真实标题索引」）：
+
+| 查询 | v1 模拟命中 | v2 命中 | v2 top title |
+| --- | --- | --- | --- |
+| 删除机制咨询 | 0 | 1 | dsh-tui 会话删除机制咨询 |
+| 删除咨询（省略词） | 0 | 1 | dsh-tui 会话删除机制咨询 |
+| FA507UV 切屏屏幕偏黄排查 | 0 | 1 | FA507UV 切屏屏幕偏黄排查 |
+| sys-analyst | 0 | 1 | 你是团队成员 sys-analyst，任务 |
+| Stage 1 plan creation | 0 | 1 | Stage 1 plan creation |
+| 会话删除机制咨询 | 0 | 1 | dsh-tui 会话删除机制咨询 |
+| 新建文件夹（工作区名） | 8 | 8 | 两者都靠 slug/cwd，不依赖 title |
+
+**可索引标题：v1 模拟 0 个 → v2 21 个**（`titleSource`: `projection_title` 21、
+`missing` 4；25 个全有真实 `cwd`）。噪声 `TRASH_RETENTION_DAYS`、
+`完全没有关系的中文词语` 仍 `count=0`。错字 `Resume Orca Agent Repositry Task`
+与修复后的 `Stage 1 plan creaton` 均命中。
+
+测试：`py_compile` OK、`unittest discover` **34 tests OK**（新增 18 个
+`tests/test_resolve_v2.py` 回归）、`e2e_communication.py` **19/19** 不变。
+
+### 12.5 仍未决（未扩大改动范围）
+
+- 4 个 `missing` 会话在投影里 `title` 与 `titleInput.first` 均为 `null`，
+  需 `pip install zstandard` 才能走 L4 日志解压；当前保持 `title=null`。
+  本轮刻意不引入该外部依赖，保持 bridge 零依赖可运行。
+- 工作区名类查询（如「新建文件夹」）返回 8 个候选且 `ambiguous=true`，
+  因为多个会话共享同一 `cwd`；这是正确的歧义，交由人工选定。
+- `prompt submit`、真删 403、未知额外字段 400、TUI 进程重启仍属第 11.3 节差距。
+
+## 13. 范围外说明
 
 本文不归档：Orca 安装/升级过程、PS7 便携版调试、DSH 插件源码全量内容、
 与本次 Function 搭建无关的仓库操作。这些内容仍可在

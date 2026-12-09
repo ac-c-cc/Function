@@ -31,24 +31,30 @@ HTTP 收令 → inbox journal → 202 accepted → 处理 → 终态 ack
 - 多命中或分数接近返回 `ambiguous: true`。
 - 被占用、归档中的会话不投递。
 
-### 后台索引（2026-12-09 实测后确定）
+### 后台索引（2026-12-09 实测后确定，第二轮优化见归档第 12 节）
 
-TUI 屏幕是**滚动尾部窗口**，不能作为会话检索索引；检索必须走后台持久化元数据。
+TUI 屏幕是**滚动尾部窗口**，不能作为会话检索索引；检索必须走后台持久化数据。
 `/resolve` 的实现约定：
 
 - 精确/前缀 `sessionId` 唯一命中即单独返回，是唯一可自动投递的路径；
-- 其余按 `sessionId / title / slug / workspace` 多字段**独立**加权打分
-  （权重 1.00 / 0.95 / 0.80 / 0.70）；
-- 归一化 NFKC、全半角、路径分隔符、TUI 框线与折行；
-- 只有**单个字段内**出现字面子串或 token 覆盖才给分，禁止跨字段拼接 token
-  （屏幕实测中 `session.delete.request` 曾因此产生假阳性）；
-- 纯 SequenceMatcher 相似度封顶在 `MIN_SCORE` 之下，只能打破平局，
-  不能凭空制造候选；
+- 其余按 `sessionId / title / slugDecoded / slug / workspace` 多字段**独立**加权打分
+  （权重 1.00 / 0.95 / 0.82 / 0.80 / 0.70）；
+- 归一化 NFKC、全半角、路径分隔符、TUI 框线与折行；slug 的 `~<hex4>`
+  中文转义解码成 `slugDecoded`；
+- 只有**单个字段内**出现字面子串、token 覆盖、英文错字 token 或中文字符覆盖
+  才给分，禁止跨字段拼接（屏幕实测中 `session.delete.request` 曾因此产生假阳性）；
+- 五层证据：字面子串 > token 覆盖 ≈ 错字/中文覆盖（封顶 0.72）> 纯相似度
+  （封顶 0.54，低于 `MIN_SCORE`，只能打破平局，不能凭空制造候选）；
 - `MIN_SCORE = 0.55`、`AMBIGUITY_GAP = 0.08`，噪声与歧义一律交人工确认；
-- 每次解析写入 `audit.jsonl`，含 query / count / ambiguous / topScore / reason。
+- 每次解析写入 `audit.jsonl`，含 query / count / ambiguous / topScore /
+  topMatch / topTitleSource / reason；
+- `expectedTitle` 做真实校验，不匹配返回 `conflict`（不再是占位放行）。
 
-标题来自会话目录内的 `meta.json` / `manifest.json` 等持久化元数据；
-无元数据时 `title` 为 `null`，但会话仍会被索引。
+**标题来源（v2）**：真实 DSH 会话目录里**没有 `meta.json`**，标题必须读
+`<dsh-home>/storages/session_projcache/sessions/<sessionId>.json` 的
+`record.rows.title.val`；为空取 `record.rows.titleInput.val.first.text`（截断）；
+再回退 `meta.json` 缓存、zstd 日志（需 `zstandard`）、`untitled-<id前8>` 展示名。
+`record.identity.cwd` 是真实 `workspace`，返回 `titleSource` 供审计。
 
 ## 新建会话前必须展示
 

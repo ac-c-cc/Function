@@ -19,7 +19,7 @@ localhost HTTP（主通道）
 
 - 只监听 `127.0.0.1`；
 - 所有请求需要 bearer token；
-- 会话索引来自后台持久化元数据（`~/.dsh/sessions/**` 与 `meta.json` 标题），**不使用 TUI 屏幕作为检索源**；
+- 会话索引来自后台持久化数据（会话目录 + `~/.dsh/storages/session_projcache/sessions/<id>.json` 投影行），**不使用 TUI 屏幕作为检索源**；
 - 支持会话扫描、模糊解析、状态查询、文本查询；
 - `prompt` 以 `draft` / `queue` 模式写入本地队列文件；
 - `submit` 模式暂时拒绝，等待 dsh-tui delivery driver；
@@ -27,7 +27,9 @@ localhost HTTP（主通道）
 - 所有请求写入 inbox/outbox/audit，可按幂等键查询终态。
 
 > 2026-12-09 更新：屏幕模糊搜索实测不可行（滚动尾部，历史召回 1/10），
-> `/resolve` 已改为后台多字段加权索引。详见
+> `/resolve` 已改为后台多字段加权索引。第二轮优化后，标题改从 DSH
+> sessions 投影行读取（真实 DSH 会话目录里并没有 `meta.json`），并支持
+> 中文省略词与英文错字召回。详见
 > [会话归档](docs/session-archive-2026-12-09.md)。
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
@@ -106,7 +108,8 @@ POST /request
 ```text
 query, candidates[], ambiguous, count, returned, topGap,
 minScore, source, reason
-candidates[]: sessionId, slug, workspace, title, score,
+candidates[]: sessionId, slug, slugDecoded, workspace, cwd,
+              title, titleSource, displayTitle, score,
               matchReason, scoreBreakdown
 ```
 
@@ -152,6 +155,40 @@ candidates[]: sessionId, slug, workspace, title, score,
 {"type":"query","query":{"text":"...","scope":"workspace|all","limit":10}}
 {"type":"status","sessionId":"...","fields":["state","workspace","title"]}
 ```
+
+## 后台模糊搜索（v2）
+
+真实 DSH 布局里，会话目录只有 `session.v4.jsonl.zstd`，**没有 `meta.json`**。
+标题改从 sessions 投影行读取，并按优先级回退：
+
+```text
+L1  <dsh-home>/storages/session_projcache/sessions/<sessionId>.json
+      → record.rows.title.val
+L2  同一文件的 record.rows.titleInput.val.first.text（截断 60 字）
+L3  会话目录内的 meta.json / manifest.json 等（兼容旧 fixture，仅作缓存）
+L4  解压 session.v4.jsonl.zstd 找 title 事件（需安装 zstandard，可选）
+L5  title=null + displayTitle=untitled-<id前8>
+```
+
+`record.identity.cwd` 作为真实 `workspace`（优于从 slug 猜测）；slug 里的
+`~<hex4>` 中文转义会解码成 `slugDecoded`（如 `~65B0~5EFA…` → `新建文件夹`）
+并一并参与检索。返回值带 `titleSource`，审计里也记录 `topTitleSource`。
+
+打分为**单字段独立**的五层证据，全部限制在单个字段内，禁止跨字段拼接：
+
+```text
+1 精确/字面子串        0.78 .. 1.00
+2 token 覆盖           0.53 .. 0.65
+3 英文错字 token       至 EVIDENCE_MAX=0.72
+4 中文字符覆盖         至 0.72（≥3 个 CJK 字、单字段覆盖率 ≥0.85，
+                       支持「删除咨询」→「会话删除机制咨询」这类省略词）
+5 纯 SequenceMatcher   封顶 0.54，低于 MIN_SCORE，不能凭空造候选
+```
+
+字段权重 `sessionId 1.00 / title 0.95 / slugDecoded 0.82 / slug 0.80 /
+workspace 0.70`。真实 `~/.dsh` 上可索引标题从 **0 个提升到 21 个**（共 25 个会话），
+内容类查询由 0 命中变为命中；噪声查询仍全部拒绝。
+`expectedTitle` 现在做真实校验，不匹配返回 `conflict`。
 
 ## 安全边界
 
