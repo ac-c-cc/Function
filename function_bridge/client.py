@@ -83,6 +83,11 @@ def main() -> int:
     delete = sub.add_parser("delete-dry-run")
     delete.add_argument("session_id")
 
+    # Accept --wait either before or after the subcommand. SUPPRESS prevents a
+    # sub-parser default from overwriting a value already set by the root parser.
+    for subparser in sub.choices.values():
+        subparser.add_argument("--wait", action="store_true", default=argparse.SUPPRESS)
+
     args = parser.parse_args()
     if args.command != "health" and not args.token:
         print("FUNCTION_BRIDGE_TOKEN is required", file=os.sys.stderr)

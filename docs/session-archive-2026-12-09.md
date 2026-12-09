@@ -201,7 +201,83 @@ python -m unittest discover -s tests -v
 
 斜杠命令（如 `/effort`）在 Git Bash 会被 MSYS 路径转换，须用 PowerShell 发送。
 
-## 11. 范围外说明
+## 11. 追加：Orca 状态任务与不依赖 Orca 的端到端测试（18:00）
+
+### 11.1 通过 Orca 发送「当前状态 + 任务」
+
+向 dsh 会话 `term_07459ba8-ce27-4546-8acd-d74f2f294017` 发送 1576 字节任务，
+内容为本归档第 1～9 节的状态摘要，并要求只读、压缩到 30 行内回答三个问题。
+Orca 返回 `input_accepted`（`pastedAt`/`enteredAt` 均存在），
+`terminal wait --for tui-idle` 满足后读屏拿到完整回复（12s 思考，ctx 144k/1.0M）。
+
+dsh 结论：
+
+1. **submit driver 必须运行在 dsh-tui 进程内**（host 插件）；独立 sidecar
+   只能写文件，无法触及输入框。两处投递入口：
+   - 后台/停放会话用 `channel.replyToAgent(sessionId, text)`（已有，等价投递 user message）；
+   - 当前 `resumeTo` 附着的会话走 Chat 提交函数；若
+     `PromptInput.controller.append/setInput` 未导出，最小改动是在 Chat 挂载时
+     注册模块级 `registerSubmitTarget(fn)`（约 10 行），由 bridge 调用。
+   - 顺序：`resolve → 判 idle/busy → append/setInput(draft) → 同一 tick submit`，
+     **禁止模拟按键**（焦点/IME 不可靠）。
+   - 端点：扩展 `POST /request`，`action.type=prompt, mode=submit`；
+     新增 `GET /submit/:ackId` 或复用 `/ack`；busy 进 queue journal，等 idle 再投。
+   - 需要 channel action：`cachedSessions/listSessions`、`replyToAgent`、
+     可选 `attachToAgent`、就绪标志（`startup-not-ready` 时拒绝）；
+     `newSession` 按现行策略拒绝。
+   - ack 增加 `submitted` / `needs_input` 两态，**不要把 accepted 当成功**。
+2. **title 来源优先级**（`meta.json` 只能当缓存，不能当唯一源）：
+   - 首选 sessions 服务的 header / 投影行（`listSessions` 返回的 title），零解析成本；
+   - 次选解压 `session.v4.jsonl.zstd` 帧取最后一条 `session/title` 事件，
+     无则取 `titleInput.first` 首条用户输入截断，并记 `titleSource`；
+   - 再次是 sqlite 索引（`dsh-session-query-sqlite`）的标题字段；
+   - 空标题回退 `untitled-<id前8>`，避免 resolve 空标题失配或误配。
+3. **不依赖 Orca 的验收**：单脚本黑盒，读 `bridge.json` → health 200 →
+   resolve 唯一命中且 score>=0.55、审计 +1 → prompt draft 可读回 →
+   prompt submit 到一次性测试会话得 202 + ack done 且日志 seq 增加 →
+   delete dryRun 返 plan 且磁盘不变 → 真删 403 → 错 token 401 →
+   未知字段 400 → 同幂等键重放同 ack、不重复执行；韧性要求杀 TUI 重启后
+   journal 重放不丢不重、loopback p95 < 2s、审计覆盖每条请求；
+   全程只碰专用测试 session。
+
+### 11.2 不依赖 Orca 的端到端沟通测试
+
+新增 `tests/e2e_communication.py`：启动**真实 bridge server 子进程**，
+只用 `function_bridge.client` CLI 与 raw urllib 走 `127.0.0.1` HTTP，
+脚本内 `ORCA_COMMANDS = 0`，**一次 orca 命令都没有调用**。
+
+```text
+py_compile                        OK
+unittest discover -s tests -q     16 tests, OK
+python tests/e2e_communication.py 19/19 checks passed
+```
+
+19 项覆盖：health 200、loopback 1 ms、只列出 2 个专用测试会话、
+resolve 唯一命中 score 0.8046 且审计 +1、sessionId 精确路由、
+**消息写入 queue 并原样读回（不依赖 Orca 的一次往返）**、
+`GET /ack` 终态、client `--wait`、submit 被拒、delete dryRun 不改磁盘、
+真删被拒、错 token 401、未知 action 400、幂等重放同 ackId 且不重复处理、
+服务重启后 journal 重放、审计覆盖 accepted/resolve/terminal。
+
+发现的真实 bug 并修复：`client.py` 的 `--wait` 放在子命令之后会被 argparse
+判为未知参数（README 示例正是这个顺序）。现给每个子解析器注册
+`--wait`，用 `default=argparse.SUPPRESS` 避免覆盖根解析器已设的值，
+前后位置都可用。
+
+### 11.3 与 dsh 目标验收的差距（v1 设计使然，非测试失败）
+
+| dsh 目标 | v1 现状 |
+| --- | --- |
+| `prompt submit` → 202 + ack done + 日志 seq 增长 | 明确拒绝 `not_implemented`，需进程内 submit driver |
+| 真删 → HTTP 403 | 返回 202 + `failed/needs_human_confirm`，语义拒绝但状态码未对齐 |
+| 未知额外字段 → 400 | v1 忽略额外字段，仅未知 `action.type` 返回 400 |
+| 杀 TUI 后 journal 重放不丢不重 | 已用 server 重启 + 同幂等键验证；未触碰 TUI 进程 |
+
+**关键边界**：这次跑通的是 bridge 通道层（请求 / journal / ack / 幂等 / 审计 /
+鉴权 / 消息往返），文本**还没有真正进入 dsh-tui 输入框**。
+按 dsh 结论，这必须在 dsh-tui 进程内实现 submit driver，属于下一阶段。
+
+## 12. 范围外说明
 
 本文不归档：Orca 安装/升级过程、PS7 便携版调试、DSH 插件源码全量内容、
 与本次 Function 搭建无关的仓库操作。这些内容仍可在

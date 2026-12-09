@@ -173,6 +173,23 @@ candidates[]: sessionId, slug, workspace, title, score,
 - 批量广播；
 - 当前会话或活跃 writer 会话。
 
+## 端到端测试（不依赖 Orca）
+
+`tests/e2e_communication.py` 会启动一个真实的 bridge server 子进程，
+只通过 `127.0.0.1` HTTP 驱动 `function_bridge.client`，全程不调用 `orca`：
+
+```bash
+python tests/e2e_communication.py
+```
+
+覆盖 health、会话索引、resolve 打分与审计、消息写入 queue 并读回、
+两段式 ack、`--wait`、submit/真删被拒、鉴权、幂等重放、服务重启后
+journal 重放、审计完整性，共 19 项检查。
+
+当前 v1 尚不能把文本投递进 dsh-tui 输入框（`submit` 被拒绝），
+这需要 dsh-tui 进程内的 submit driver，详见
+[会话归档第 11 节](docs/session-archive-2026-12-09.md)。
+
 ## 数据目录
 
 默认：
