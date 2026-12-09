@@ -346,7 +346,93 @@ resolve 唯一命中 score 0.8046 且审计 +1、sessionId 精确路由、
   因为多个会话共享同一 `cwd`；这是正确的歧义，交由人工选定。
 - `prompt submit`、真删 403、未知额外字段 400、TUI 进程重启仍属第 11.3 节差距。
 
-## 13. 范围外说明
+## 13. 追加：通过 Orca 交付 submit driver 实现（18:30）
+
+### 13.1 派发方式
+
+向 dsh 会话 `term_07459ba8-ce27-4546-8acd-d74f2f294017` 发送 2853 字节任务，
+内容为第 1～12 节状态摘要 + 明确的实现要求（**实际写代码落盘，不要只给方案**）：
+新增 `submit_driver.py`、最小改 `server.py`、新增 `docs/submit-driver.md`，
+禁止改现有测试、禁止 commit/push、禁止改 `~/.dsh` 生产文件与真实删除。
+Orca 返回 `input_accepted`；dsh 自行列出 6 步任务清单并逐项执行，
+`terminal wait --for tui-idle` 满足后读屏拿到结论。
+
+### 13.2 重要修正：dsh-tui 已内置注入通道
+
+上一轮（第 11.1 节）的假设是「必须在 dsh-tui 进程内新增
+`registerSubmitTarget(fn)` 约 10 行」。dsh 核对源码后修正：
+
+- **绑定会话 0 补丁**。`dsh-tui 0.20.2` 自带 inject channel：
+  Windows `\\.\pipe\dsh-tui-inject-<sessionId>`，POSIX `<DATA_DIR>/inject/<id>.sock`，
+  发现文件 `<DATA_DIR>/inject/servers.json`（`[{pid,sessionId,cwd,socketPath,startedAt}]`），
+  NDJSON 两行：`prompt.append` + `command.execute/prompt.submit`。
+- 已核对的真实 API：`inject-channel.js`（`socketPathFor` / `SERVERS_FILE` /
+  `parseInjectMessage`）、`plugin.js:3323-3351 bindInjectChannel`、
+  `Chat.js:2164-2190 injectControllerRef{append,submit}`、
+  `channel-ui.d.ts:528 channel.submit(text,images?)`、`:890 replyToAgent`、`:76 channel.ready`、
+  `PromptInput.js:749-823`。**控制器实际有 `append`、没有 `setInput`**。
+  原提案的 `registerSubmitTarget` 挂载点其实就是已有的 `injectControllerRef`，不必新增。
+- **停放会话**无 endpoint，只能入 `queue/submit/`；若要直投，唯一补丁点是
+  `plugin.js:3332-3344 bindInjectChannel` 的绑定范围（需把单会话扩成每个 live agent 一个通道），
+  但 `agentViewRows()` 不含 live 句柄，**live id 来源待核，本轮未注入、未改任何 `node_modules`**。
+
+### 13.3 交付物
+
+| 文件 | 作用 |
+| --- | --- |
+| `function_bridge/submit_driver.py`（新增） | 发现 / 状态探测 / 投递 / 排队 / TTL / 幂等 / 审计 |
+| `function_bridge/server.py`（改，+78/−2） | `mode=submit` 走 `_submit_prompt`；`accept()` 末尾 `_drain_pending()`；`/health` 暴露 endpoint 数 |
+| `docs/submit-driver.md`（新增） | 真实 API 对照、状态机、边界、停放会话可选补丁片段 |
+| `tests/test_submit_driver.py`（新增） | 10 个新单测（旧测试文件未动） |
+
+状态值：`submitted` / `queued` / `needs_input` / `expired` / `unavailable` / `failed`。
+顺序 `gate → probe → deliver → submitted`；`needsInput` 或 `requireConfirm` 未批准时 withhold；
+无 endpoint 时入队并返回旧错误码 `not_implemented` + `queued:true`（保持 E2E 第 7 项断言不改），
+该会话被 `/resume` 绑定后，下一次任意 `/request` 触发 `drain`，原 ack 从 `failed` 变 `done`。
+
+兼容与安全细节：精确 `sessionId` 匹配（含 `session-` 前缀变体），**禁止按 cwd 猜会话**；
+Windows 不用 `os.kill(pid,0)` 探活（CPython 会走 `TerminateProcess` 等于杀进程）；
+队列文件名消毒；审计不记 prompt 正文；`DSH_TUI_INJECT_DIR` 可覆盖目录供测试隔离。
+
+### 13.4 独立验证（未采信 dsh 自报）
+
+```text
+py_compile                         OK
+unittest discover -s tests -v      44 tests OK（34 旧 + 10 新）
+tests/e2e_communication.py         19/19 checks passed
+真实 ~/.dsh-tui/inject/servers.json 发现 2 个 endpoint（pid 25644 / 10260）
+```
+
+另做一次**安全的 HTTP 全链路验证**：真实 discover 文件 + 真实投影 home，
+但把 `submit_driver.transport` 替换为捕获器（**未向真实 dsh-tui 写入任何字节**）：
+
+```text
+POST /request mode=submit -> 202 done
+  submitState=submitted  delivery=inject_channel
+  phases=[gate, probe, deliver, submitted]
+  sessionState={busy:false, needsInput:false, lastSeq:643, source:projection}
+  捕获两行 NDJSON：
+    {"type":"prompt.append","text":"..."}
+    {"type":"command.execute","command":"prompt.submit"}
+GET /ack?id=... -> 200 done，result.delivery=inject_channel
+GET /health -> submitDriver.endpoints = 2
+```
+
+幂等复查：`accept()` 在 `outbox/<id>.json` 已存在时直接返回旧 ack，不会重复 `process()`，
+因此重复请求不会二次投递。`_drain_pending()` 每次请求给队列一次有界机会，无常驻线程。
+
+### 13.5 本轮之后仍未决
+
+- **没有对真实活跃 dsh 会话写入 prompt**（避免打断用户工作），真投递只由
+  单测注入 transport 与本次捕获器验证；真实命名管道写入由 dsh 用临时 Node 服务自检过。
+- `submit` 默认 `requireConfirm=false`，即持 token 者可直接向绑定会话提交并触发模型生成；
+  文档 5.5 要求「发送方白名单」，但代码目前只有 Bearer token 鉴权，**白名单尚未实现**。
+- `prompt.append` 追加到实时 composer，若已有草稿会合并，ack 只能标 `mergedWithDraft: unknown`；
+  socket 无回执帧，`submitted` 只代表注入端接受，不代表模型已看见。
+- 停放会话直投补丁未应用（live id 来源待核）；真删 403、未知额外字段 400、
+  TUI 进程重启仍是第 11.3 节差距。
+
+## 14. 范围外说明
 
 本文不归档：Orca 安装/升级过程、PS7 便携版调试、DSH 插件源码全量内容、
 与本次 Function 搭建无关的仓库操作。这些内容仍可在

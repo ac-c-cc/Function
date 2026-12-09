@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+try:  # package import (`python -m function_bridge.server`)
+    from .submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
+except ImportError:  # direct script execution (`python function_bridge/server.py`)
+    from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
+
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status"}
 
@@ -168,6 +173,20 @@ class Bridge:
         self.audit = root / "audit.jsonl"
         for directory in (self.inbox, self.outbox, self.queue):
             directory.mkdir(parents=True, exist_ok=True)
+        # Submit delivery goes through dsh-tui's own injection channel
+        # (<DATA_DIR>/inject/servers.json + per-session socket). The directory is
+        # overridable so tests never touch the real ~/.dsh-tui.
+        inject_dir = (
+            Path(os.environ["DSH_TUI_INJECT_DIR"])
+            if os.environ.get("DSH_TUI_INJECT_DIR")
+            else default_inject_dir()
+        )
+        self.submit_driver = SubmitDriver(
+            dsh_home=self.dsh_home,
+            queue_dir=self.queue,
+            audit=self._audit,
+            inject_dir=inject_dir,
+        )
 
     def _write_json(self, path: Path, value: Any) -> None:
         path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -443,6 +462,32 @@ class Bridge:
             return result["candidates"], "ambiguous_target"
         return result["candidates"], None
 
+    def _submit_prompt(self, req: dict[str, Any], row: dict[str, Any],
+                       action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Hand a submit to the dsh-tui injection driver (see submit_driver.py).
+
+        Only `submitState == "submitted"` is a done ack. A queued request keeps
+        the legacy `not_implemented` error code -- bridge v1's E2E asserts it
+        when no TUI endpoint exists -- while `queued: true` tells the caller the
+        prompt is parked and will be drained once the session is bound.
+        """
+        policy = req.get("policy") or {}
+        confirm = action.get("confirm") or {}
+        outcome = self.submit_driver.submit(
+            request_id=str(req["id"]),
+            session_id=str(row["sessionId"]),
+            text=str(action.get("text", "")),
+            ts=req.get("ts"),
+            ttl_ms=policy.get("ttlMs", DEFAULT_TTL_MS),
+            require_confirm=bool(policy.get("requireConfirm")),
+            human_approved=bool(confirm.get("humanApproved")),
+        )
+        result = {**outcome, "mode": "submit"}
+        result.setdefault("error", None if outcome.get("submitState") == "submitted" else "delivery_failed")
+        if outcome.get("submitState") == "submitted":
+            return "done", result
+        return "failed", result
+
     def process(self, req: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         action = req["action"]
         action_type = action["type"]
@@ -478,7 +523,7 @@ class Bridge:
                 return "failed", {"error": "needs_human_confirm", "message": "new session creation is not automatic"}
             mode = action.get("mode", "draft")
             if mode == "submit":
-                return "failed", {"error": "not_implemented", "message": "submit requires a downstream TUI driver"}
+                return self._submit_prompt(req, rows[0], action)
             payload = {
                 "id": req["id"],
                 "at": utc_now(),
@@ -544,7 +589,37 @@ class Bridge:
         }
         self._write_json(outbox_path, ack)
         self._audit("terminal", requestId=request_id, status=status)
+        self._drain_pending()
         return 202, ack
+
+    def _drain_pending(self) -> None:
+        """Opportunistically deliver prompts queued while their session was parked.
+
+        No daemon thread: each request gives the queue one bounded chance, so a
+        submit that arrived before its session was bound lands on a later call.
+        """
+        try:
+            delivered = self.submit_driver.drain()
+        except Exception as error:  # never let queue upkeep fail the request
+            self._audit("submit_drain_failed", error=str(error))
+            return
+        for request_id, patch in delivered:
+            path = self.outbox / f"{request_id}.json"
+            if not path.is_file():
+                continue
+            try:
+                ack = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            result = dict(ack.get("result") or {})
+            result.update(patch)
+            result["error"] = None
+            ack["status"] = "done"
+            ack["result"] = result
+            ack["error"] = None
+            ack["at"] = utc_now()
+            self._write_json(path, ack)
+            self._audit("submit_ack_updated", requestId=request_id)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -577,7 +652,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/health":
-            self._send(200, {"ok": True, "service": "function-bridge", "at": utc_now()})
+            self._send(200, {"ok": True, "service": "function-bridge", "at": utc_now(),
+                             "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())}})
             return
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})

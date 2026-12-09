@@ -22,15 +22,18 @@ localhost HTTP（主通道）
 - 会话索引来自后台持久化数据（会话目录 + `~/.dsh/storages/session_projcache/sessions/<id>.json` 投影行），**不使用 TUI 屏幕作为检索源**；
 - 支持会话扫描、模糊解析、状态查询、文本查询；
 - `prompt` 以 `draft` / `queue` 模式写入本地队列文件；
-- `submit` 模式暂时拒绝，等待 dsh-tui delivery driver；
+- `submit` 模式通过 dsh-tui 自带 inject channel 投递到**已绑定**会话的
+  输入框（无需修改 dsh-tui）；停放会话先入队，绑定后由 drain 补投；
 - `delete_session` 目前只支持 `dryRun`，真实 trash / purge 全部拒绝；
 - 所有请求写入 inbox/outbox/audit，可按幂等键查询终态。
 
 > 2026-12-09 更新：屏幕模糊搜索实测不可行（滚动尾部，历史召回 1/10），
 > `/resolve` 已改为后台多字段加权索引。第二轮优化后，标题改从 DSH
 > sessions 投影行读取（真实 DSH 会话目录里并没有 `meta.json`），并支持
-> 中文省略词与英文错字召回。详见
-> [会话归档](docs/session-archive-2026-12-09.md)。
+> 中文省略词与英文错字召回。
+> 18:30 追加：通过 Orca 交付的 submit driver 已落地，绑定会话可真投递。
+> 详见 [会话归档](docs/session-archive-2026-12-09.md) 与
+> [submit driver 说明](docs/submit-driver.md)。
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
 
@@ -55,6 +58,7 @@ python -m function_bridge.server --port 8765
 --dsh-home DSH 主目录，默认 ~/.dsh
 --host     默认 127.0.0.1
 --port     默认 8765
+DSH_TUI_INJECT_DIR  覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
 ```
 
 ## 客户端示例
@@ -150,7 +154,8 @@ candidates[]: sessionId, slug, slugDecoded, workspace, cwd,
 支持的 action：
 
 ```json
-{"type":"prompt","text":"...","mode":"draft|queue","waitForIdle":true}
+{"type":"prompt","text":"...","mode":"draft|queue|submit","waitForIdle":true}
+{"type":"prompt","text":"...","mode":"submit","confirm":{"humanApproved":true}}
 {"type":"delete_session","sessionId":"...","intent":"trash","dryRun":true}
 {"type":"query","query":{"text":"...","scope":"workspace|all","limit":10}}
 {"type":"status","sessionId":"...","fields":["state","workspace","title"]}
@@ -198,10 +203,12 @@ workspace 0.70`。真实 `~/.dsh` 上可索引标题从 **0 个提升到 21 个*
 - `status`
 - 已存在会话的 `prompt` draft/queue
 - `delete_session` dryRun
+- 已绑定会话的 `prompt` submit（写入 dsh-tui inject channel；
+  `policy.requireConfirm=true` 时需 `action.confirm.humanApproved=true`）
 
 拒绝或需要人工确认：
 
-- `prompt` submit；
+- 停放/无 endpoint 会话的 `submit`（入队，不自动切换用户会话）；
 - 新建会话；
 - 真删会话；
 - purge；
@@ -223,9 +230,10 @@ python tests/e2e_communication.py
 两段式 ack、`--wait`、submit/真删被拒、鉴权、幂等重放、服务重启后
 journal 重放、审计完整性，共 19 项检查。
 
-当前 v1 尚不能把文本投递进 dsh-tui 输入框（`submit` 被拒绝），
-这需要 dsh-tui 进程内的 submit driver，详见
-[会话归档第 11 节](docs/session-archive-2026-12-09.md)。
+E2E 使用专用测试会话，因此 `submit` 仍走「无 endpoint → 拒绝」分支以保持 v1
+契约；真投递由 `tests/test_submit_driver.py` 与
+[submit driver 说明](docs/submit-driver.md) 覆盖。真实环境是否存在可投递
+endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
 
 ## 数据目录
 
@@ -244,3 +252,4 @@ journal 重放、审计完整性，共 19 项检查。
 - [Orca 正确沟通方式](docs/orca-communication.md)
 - [跨 Agent 交换设计结论](docs/cross-agent-design.md)
 - [2026-12-09 会话归档（仅限此次搭建）](docs/session-archive-2026-12-09.md)
+- [submit driver：把 prompt 送进 dsh-tui](docs/submit-driver.md)
