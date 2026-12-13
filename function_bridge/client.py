@@ -80,6 +80,15 @@ def main() -> int:
     prompt.add_argument("session_id")
     prompt.add_argument("text")
     prompt.add_argument("--mode", choices=["draft", "queue"], default="draft")
+    read = sub.add_parser("read")
+    read.add_argument("session_id")
+    read.add_argument("--scope", choices=["messages", "events", "summary"], default="messages")
+    read.add_argument("--limit", type=int, default=50)
+    read.add_argument("--offset", type=int, default=0)
+    read.add_argument("--max-bytes", type=int, default=262144)
+    read.add_argument("--types", help="comma-separated event types (overrides --scope)")
+    read.add_argument("--include-reasoning", action="store_true")
+    read.add_argument("--include-trash", action="store_true")
     delete = sub.add_parser("delete-dry-run")
     delete.add_argument("session_id")
 
@@ -110,6 +119,14 @@ def main() -> int:
         elif args.command == "prompt":
             target = {"kind": "session", "sessionId": args.session_id}
             action = {"type": "prompt", "text": args.text, "mode": args.mode, "waitForIdle": True}
+        elif args.command == "read":
+            target = {"kind": "session", "sessionId": args.session_id}
+            action = {"type": "read", "scope": args.scope, "limit": args.limit,
+                      "offset": args.offset, "maxBytes": args.max_bytes,
+                      "includeReasoning": args.include_reasoning,
+                      "includeTrash": args.include_trash}
+            if args.types:
+                action["types"] = [item.strip() for item in args.types.split(",") if item.strip()]
         else:
             target = {"kind": "session", "sessionId": args.session_id}
             action = {"type": "delete_session", "sessionId": args.session_id, "intent": "trash", "dryRun": True}

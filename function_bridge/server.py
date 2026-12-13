@@ -6,7 +6,7 @@ Security model follows the DeepSeek review:
 - bearer token required for every request except /health
 - all requests are journaled before processing
 - two-phase ack: 202 accepted, then GET /ack?id=... for terminal state
-- query/status are read-only
+- query/status/read are read-only; read returns bounded, decompressed log events
 - prompt/draft is queued to disk; submit requires an explicit downstream driver
 - delete_session only supports dryRun; real trash/purge is intentionally denied
 """
@@ -28,11 +28,13 @@ from urllib.parse import parse_qs, urlparse
 
 try:  # package import (`python -m function_bridge.server`)
     from .submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
+    from .read_driver import ReadError, read_session_log
 except ImportError:  # direct script execution (`python function_bridge/server.py`)
     from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
+    from read_driver import ReadError, read_session_log
 
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
-ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status"}
+ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status", "read"}
 
 # --- Backend fuzzy resolution -------------------------------------------------
 # Lessons from the 2026-12-09 screen probe (see docs/session-archive-2026-12-09.md):
@@ -488,12 +490,47 @@ class Bridge:
             return "done", result
         return "failed", result
 
+    def _read_session(self, req: dict[str, Any], rows: list[dict[str, Any]],
+                       action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Read-only window into a durable session log (see read_driver.py).
+
+        The audit line records ids/counts only -- never event text.
+        """
+        session_id = str(req["target"].get("sessionId")
+                         or (rows[0]["sessionId"] if rows else ""))
+        if not session_id:
+            return "failed", {"error": "bad_request", "message": "read needs a sessionId or a unique resolve"}
+        try:
+            result = read_session_log(
+                self.dsh_home,
+                session_id,
+                scope=action.get("scope", "messages"),
+                types=action.get("types"),
+                limit=action.get("limit"),
+                offset=action.get("offset"),
+                max_bytes=action.get("maxBytes"),
+                include_reasoning=bool(action.get("includeReasoning")),
+                include_trash=bool(action.get("includeTrash")),
+            )
+        except ReadError as error:
+            return "failed", {"error": error.code, "message": error.message}
+        self._audit("read", requestId=req["id"], sessionId=session_id,
+                    scope=result["scope"], location=result["location"],
+                    returned=result["returned"], matchedEvents=result["matchedEvents"])
+        return "done", result
+
     def process(self, req: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         action = req["action"]
         action_type = action["type"]
         rows, error = self._session_rows(req)
+        # Trashed sessions are outside sessions(); let the read driver find them.
+        if action_type == "read" and error == "not_found" and action.get("includeTrash"):
+            error = None
         if error:
             return "failed", {"error": error, "candidates": rows[:10] if error == "ambiguous_target" else None}
+
+        if action_type == "read":
+            return self._read_session(req, rows, action)
 
         if action_type == "query":
             query = action.get("query", {})

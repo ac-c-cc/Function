@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -68,7 +69,8 @@ def envelope(target: dict, action: dict, request_id: str | None = None) -> dict:
     return {
         "version": 1,
         "id": rid,
-        "ts": "2026-12-09T18:00:00Z",
+        # Fresh timestamp: submit enforces policy.ttlMs against `ts`.
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "from": {"agent": "e2e"},
         "auth": {"token": TOKEN},
         "target": target,

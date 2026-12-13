@@ -20,7 +20,7 @@ localhost HTTP（主通道）
 - 只监听 `127.0.0.1`；
 - 所有请求需要 bearer token；
 - 会话索引来自后台持久化数据（会话目录 + `~/.dsh/storages/session_projcache/sessions/<id>.json` 投影行），**不使用 TUI 屏幕作为检索源**；
-- 支持会话扫描、模糊解析、状态查询、文本查询；
+- 支持会话扫描、模糊解析、状态查询、文本查询，以及 `read`（只读、有界的会话日志事件读取）；
 - `prompt` 以 `draft` / `queue` 模式写入本地队列文件；
 - `submit` 模式通过 dsh-tui 自带 inject channel 投递到**已绑定**会话的
   输入框（无需修改 dsh-tui）；停放会话先入队，绑定后由 drain 补投；
@@ -89,6 +89,9 @@ python -m function_bridge.client status <session-id> --wait
 python -m function_bridge.client query "下载" --limit 5 --wait
 python -m function_bridge.client prompt <session-id> "下载 xxx 到 yyy" --mode draft --wait
 python -m function_bridge.client delete-dry-run <session-id> --wait
+python -m function_bridge.client read <session-id> --limit 50 --wait
+python -m function_bridge.client read <session-id> --scope summary --wait
+python -m function_bridge.client read <session-id> --include-trash --limit 20 --wait
 ```
 
 ## 端点
@@ -159,7 +162,27 @@ candidates[]: sessionId, slug, slugDecoded, workspace, cwd,
 {"type":"delete_session","sessionId":"...","intent":"trash","dryRun":true}
 {"type":"query","query":{"text":"...","scope":"workspace|all","limit":10}}
 {"type":"status","sessionId":"...","fields":["state","workspace","title"]}
+{"type":"read","scope":"messages|events|summary","limit":50,"offset":0,"maxBytes":262144,"types":["user/message"],"includeReasoning":false,"includeTrash":false}
 ```
+
+### `read`：只读会话日志
+
+`read` 是 `submit driver` 的反方向，由 `function_bridge/read_driver.py` 实现：
+
+- 按 `sessionId` **精确**定位日志，绝不按 cwd/title 猜；
+- `session.v4.jsonl.zstd` 是**多帧拼接 zstd**，`decompress()` 只出第一帧，
+  必须用 `stream_reader()` 流式解压（依赖可选的 `zstandard`）；
+- `scope=messages`（默认）只回 `user/message` + `assistant/message`，
+  从 `data.content[]` / `data.message.content[]` 提取 `text`，默认过滤 reasoning；
+  `scope=events` 回所有事件类型，`scope=summary` 只回计数/直方图/时间范围；
+- 有界返回：`limit` 1–500、`maxBytes` 上限 2 MiB、解压上限 128 MiB，
+  `hasMore` / `truncatedBy` / `offset` 用于翻页；审计行只记 id 与计数，**不记正文**；
+- `includeTrash=true` 可读取 `~/.dsh/trash/<id>-<ts>/` 下已删除会话
+  （它们不在 `/sessions` 索引里）。
+
+实测（2026-12-13，真实 `~/.dsh`）：「插件」会话 6.35 MB 压缩日志 →
+21.7 MB 文本 / 6767 事件 / 1015 条消息 / 46 turns；29 份活跃+回收站日志
+全部解压成功。
 
 ## 后台模糊搜索（v2）
 
@@ -201,6 +224,7 @@ workspace 0.70`。真实 `~/.dsh` 上可索引标题从 **0 个提升到 21 个*
 
 - `query`
 - `status`
+- `read`（只读、有界；`includeTrash` 只扩大可搜索范围，不改动任何会话文件）
 - 已存在会话的 `prompt` draft/queue
 - `delete_session` dryRun
 - 已绑定会话的 `prompt` submit（写入 dsh-tui inject channel；
@@ -253,3 +277,4 @@ endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
 - [跨 Agent 交换设计结论](docs/cross-agent-design.md)
 - [2026-12-09 会话归档（仅限此次搭建）](docs/session-archive-2026-12-09.md)
 - [submit driver：把 prompt 送进 dsh-tui](docs/submit-driver.md)
+- [read action 的设计取舍](docs/read-action.md)

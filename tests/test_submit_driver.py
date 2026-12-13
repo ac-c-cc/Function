@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -177,7 +178,9 @@ class BridgeSubmitWiringTests(unittest.TestCase):
         return {
             "version": 1,
             "id": "req-wire-1",
-            "ts": "2026-12-09T18:30:00Z",
+            # Fresh timestamp: the driver enforces policy.ttlMs against `ts`,
+            # so a hard-coded date turns these tests into a time bomb.
+            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "from": {"agent": "workbuddy"},
             "auth": {"token": "token"},
             "target": {"kind": "session", "sessionId": SESSION},
