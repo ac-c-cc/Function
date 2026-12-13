@@ -203,3 +203,30 @@ dsh-tui 的 local-proxy 不支持。消息投递本身已完成，要让模型�
 在该会话里换 route 或清掉旧 request/header 的 effort 字段。
 
 验证后 TUI 进程已停、端点清理为 `[]`。
+
+### 7.2 effort:auto 拒绝的修复（2026-12-13）
+
+resume 老会话后，模型请求以
+`UNSUPPORTED_REASONING_EFFORT ... effort "auto"` 失败。根因与修复：
+
+- 根因：桌面版 profile 装了 `dsh-think-effort@0.7.6`，该插件在适配层把
+  `auto` 折叠为 model-default；dsh-tui profile 没装，且手工声明的
+  `local-proxy / deepseek-v4.1-flash-1017` 在 pi-ai 目录里查不到
+  `reasoningEfforts`，于是任何 effort 都被引擎在请求前拒绝。
+  （见 `dsh-think-effort/README.md`「手工声明网关模型」一节。）
+- 修复（3 处，均已备份原文件）：
+  1. `~/.dsh/profiles/dsh-tui/cordis.patch.yml`：给模型加
+     `reasoningEfforts: {low: low, high: high, max: max}`
+     （**故意不写顶层 `reasoning: high`**，本地代理不接受）；
+  2. `~/.dsh-tui/effort.json`：写入 `{"effort":"high"}`；
+  3. 从桌面版 profile 复制 `dsh-think-effort@0.7.6` 到 dsh-tui 的
+     `node_modules/`，并在 `package.json` 的 dependencies + bundles
+     加入 `dsh-think-effort`（插件默认配置 `autoLevel: model-default`
+     即够，无需改 patch）。
+  `dsh-tui doctor` 通过。
+- 验证：ConPTY 绑定原「插件」会话 → bridge submit →
+  `seq=6786 agent/inbox/spliced` 注入、`seq=6793 user/message`、
+  `seq=6797 request/header`（仍写 `reasoningEffort:auto`，但适配层已解析）、
+  **`seq=6799 assistant/message` 内容为 `OK-fixed`**、
+  `seq=6803 turn/end reason=completed`。**模型正常回复，闭环完成。**
+- 验证后已停 TUI、端点清理为 `[]`；仓库代码未改动（纯配置修复）。
