@@ -177,3 +177,29 @@ openInjectChannel(injectSessionId, channel.cwd, {
 
 **结论**：profile 与绑定无关、写句柄归属才是关键。bridge 的 submit
 driver 无需改动；只要目标会话的写句柄空闲且有 TUI 绑定，就能真实投递。
+
+### 7.1 目标「插件」会话绑定成功（2026-12-13 16:17）
+
+用户关闭桌面版会话释放写句柄后（探测确认所有会话写锁均为 `no-sem`），
+用 `bind_and_submit.sh`（工作区根目录）一键完成：
+
+- `FREE (no semaphore)` → ConPTY `dsh-tui --resume session-182002e3-...` →
+  `servers.json` 出现端点 → `/health endpoints=1`；
+- bridge `mode=submit` → `status=done / submitState=submitted /
+  delivery=inject_channel`；
+- **日志验证**：`session.v4.jsonl.zstd` 的 `seq=6768` 出现
+  `agent/inbox/spliced`，`inserted[0].content[0].text` 就是注入文本；
+  `seq=6769` 是 `turn/start`（turn 47）——**消息真的进入了目标会话并
+  触发新一轮对话**。
+
+注意验证脚本要用 `scope=events` 搜 `agent/inbox/spliced`；`scope=messages`
+只含 `user/message` + `assistant/message`，看不到注入事件，会误判为 0。
+
+遗留（与 bridge 无关）：turn 47 以
+`UNSUPPORTED_REASONING_EFFORT: provider "local-proxy" model
+"deepseek-v4.1-flash-1017" does not support reasoning effort "auto"` 结束——
+resume 复用了该会话在桌面版记录的 model route（带 `effort: auto`），而
+dsh-tui 的 local-proxy 不支持。消息投递本身已完成，要让模型正常回复需
+在该会话里换 route 或清掉旧 request/header 的 effort 字段。
+
+验证后 TUI 进程已停、端点清理为 `[]`。
