@@ -139,3 +139,41 @@ openInjectChannel(injectSessionId, channel.cwd, {
 5. 会话当时不在前台：ack 为 `failed/not_implemented` + `queued:true`；在该会话被 `/resume` 绑定后，下一次任意 `/request` 会触发 `drain`，原 ack 变为 `done`。
 
 本地已验证：44 个单测（34 旧 + 10 新）全过；E2E 19/19 全过；另用 Node 起的临时命名管道服务做了一次真实传输自检，两行 NDJSON 原样到达（该临时目录已删除）。
+## 7. 真实绑定验证（2026-12-13）
+
+用 ConPTY（从桌面版 `app.asar` 提取 `node-pty` 的 JS + 复用其
+`conpty.node`）启动 `dsh-tui --resume <id>`，给 TUI 一个真 TTY。结论：
+
+1. **目标「插件」会话绑不上**，完整错误：
+   ```
+   cannot resume session "session-182002e3-...": session "..." is already
+   owned by an active write handle
+   ```
+   原因不是 profile，而是 DSH 的**单写者内核锁**：Windows 用
+   `Local\dsh-session-lock-<sha256(小写.session.lock 绝对路径)>` 命名信号量
+   （`@deepseek-ai/dsh-session-persistence-jsonl/src/{lease,win32}.ts`），
+   count=0 表示被持有。实测 21 个会话里只有「插件」和一个空壳会话
+   `d0528ccf` 的锁是 HELD，其余 19 个信号量不存在（FREE）。桌面版
+   `DeepSeek Harness.exe` 正持有「插件」会话的写句柄，因此任何 TUI
+   `--resume` 都会拒绝——**这是防双写日志的保护，不能靠删锁文件或
+   强杀绕过**（源码明确：live but wedged holder keeps the lock until
+   its process exits）。要绑定它，必须由用户先在桌面版里关闭/切换该会话，
+   让写句柄正常释放。
+2. **绑定链路本身可用**：换一个锁空闲的会话
+   `session-c273ab2c-...`（「下载安装两个 dsh 插件」）用同样方式
+   `--resume`，TUI 正常进入界面，`~/.dsh-tui/inject/servers.json`
+   立刻出现该 id 的 endpoint，`/health` 的 `submitDriver.endpoints=1`。
+   经 bridge 发 `mode=submit`，ack 为：
+   ```
+   submitState=submitted · delivery=inject_channel · inboxQueued=false
+   ```
+   4 秒后 `read` 复查日志：`totalEvents 289→309`、`turns 2→3`，
+   注入文本在 `seq=295 user/message` 命中，模型回复在 `seq=303`。
+   **证明 send→inject→compose→submit→模型→落盘整条链路真实闭环**，
+   不只是"注入端接受"。
+3. 验证后已停掉 TUI 进程、确认写锁释放；dsh-tui 退出时会重写
+   `servers.json`（不清理自己的旧记录），测试残留已移除，
+   当前发现文件为 `[]`，与"无常驻 TUI"一致。
+
+**结论**：profile 与绑定无关、写句柄归属才是关键。bridge 的 submit
+driver 无需改动；只要目标会话的写句柄空闲且有 TUI 绑定，就能真实投递。
