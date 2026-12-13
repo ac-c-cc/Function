@@ -32,8 +32,11 @@ localhost HTTP（主通道）
 > sessions 投影行读取（真实 DSH 会话目录里并没有 `meta.json`），并支持
 > 中文省略词与英文错字召回。
 > 18:30 追加：通过 Orca 交付的 submit driver 已落地，绑定会话可真投递。
-> 详见 [会话归档](docs/session-archive-2026-12-09.md) 与
-> [submit driver 说明](docs/submit-driver.md)。
+> 12-13 更正：会话数据全局共享、不带 profile 标签，「桌面版会话」与
+> 「绑定会话」是两个正交维度；`submit` 只取决于此刻是否被 dsh-tui 绑定。
+> 详见 [会话归档](docs/session-archive-2026-12-09.md)、
+> [submit driver 说明](docs/submit-driver.md) 与
+> [read action / 概念更正](docs/read-action.md)。
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
 

@@ -21,11 +21,35 @@ agent --HTTP 信封--> function-bridge --driver--> 具体宿主的通道 --> 会
 - `read_driver.py` 是**读取** driver：定位 `session.v4.jsonl.zstd` → 流式解压
   → 解析 NDJSON 事件 → 有界返回。它是「拿出来」的那一层。
 
-所以之前说的「缺桌面版 delivery driver」，指的是：桌面版
-`DeepSeek Harness.exe` 不创建 `dsh-tui-inject-*` 命名管道，`63738` 是
-`dsh-remote-web` 配对页且 `disabled: true`，chameleon 插件也只有
-`list/delete/restore`，**没有任何可写消息的宿主通道**。桥没有可对接的
-delivery driver，`submit` 只能 `queued` + `not_implemented`。
+### 「桌面版会话」与「绑定会话」是两个正交维度（2026-12-13 更正）
+
+之前说「缺桌面版 delivery driver」不够精确，容易让人以为会话自带
+「桌面版 / dsh-tui」归属标签。实测否定了这一点：
+
+- `session_projcache/sessions/<id>.json` 的 `record.identity` 只有
+  `formatVersion / createdAt / cwd / isSeeded / inheritedEventCount`；
+- 会话目录 `~/.dsh/sessions/<slug>/<id>/` 里只有 `session.v4.jsonl.zstd`，
+  没有 manifest、没有 profile 标记。
+
+**会话数据是全局共享的，不记录是哪个 profile 创建的。** 因此：
+
+| 维度 | 取值 | 由什么决定 | 影响 read | 影响 submit |
+|---|---|---|---|---|
+| 宿主 / profile | desktop / dsh-tui / headless | 用哪个应用启动、装哪些插件 | 无 | 无（间接：决定谁可能创建 inject 端点） |
+| 绑定状态 | 已绑定 / 停放 | 此刻有没有 dsh-tui 进程把该会话接在界面上 | 无 | **决定性**：只有已绑定才有 inject 端点 |
+
+准确表述是：**当前没有 dsh-tui 绑定的会话 `submit` 只能排队**，
+与它最初在哪个 profile 创建无关。`「插件」`会话之所以发不进去，不是因为
+它是「桌面版会话」，而是因为此刻没有任何 dsh-tui 进程绑定它——同一个会话
+只要用 dsh-tui `/resume` 打开并绑定，就有了 inject 端点，`submit` 即可
+`submitted`。
+
+桌面版侧的具体障碍（为什么当前这个会话没被绑定）：
+`DeepSeek Harness.exe` 走 `dsh-desktop-host`，不创建 `dsh-tui-inject-*`
+命名管道；`63738` 是 `dsh-remote-web` 配对页（`dsh-remote-web` 在
+`cordis.patch.yml` 里 `disabled: true`，需 43 字符 token）；chameleon 插件
+只有 `list/delete/restore`，**没有可写消息的宿主通道**。所以桥即便有
+delivery driver，也没有可对接的端点——缺口在「绑定/端点」，不在「driver 代码」。
 
 注意「delivery driver」和「read」是两件事：加 read 让桥能**读**所有会话，
 但并没有让桥能**发**消息给桌面版会话。
