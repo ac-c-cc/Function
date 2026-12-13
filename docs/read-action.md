@@ -61,12 +61,54 @@ delivery driver，也没有可对接的端点——缺口在「绑定/端点」�
 | 权限 | 只读，不写会话目录；HTTP 仍需 bearer token |
 | 定位 | 按 sessionId 精确匹配，`session-<uuid>` / `<uuid>` 两种拼写；`includeTrash=true` 才搜 `~/.dsh/trash` |
 | 解压 | `zstandard` 可选依赖；多帧拼接 zstd 必须 `stream_reader()`；解压上限 128 MiB |
-| 返回 | `limit` 1–500、`maxBytes` 上限 2 MiB；`hasMore` / `truncatedBy` / `offset` 翻页 |
+| 返回 | `limit` 1–500、`maxBytes` 上限 2 MiB；`matchedEvents` 给匹配总数，`hasMore` / `truncatedBy` / `offset` 翻页 |
 | 内容 | 默认只给 `text` 部分，过滤 reasoning；`includeReasoning=true` 显式打开 |
 | 审计 | 只记 requestId/sessionId/scope/location/计数，绝不记事件正文 |
 
 `scope=summary` 适合先探测规模（totalEvents / typeHistogram / turns /
 firstTime / lastTime），再决定要不要分页拉正文。
+
+## 读取最新 N 条：`offset` 是头锚定的
+
+`limit` / `offset` 都从匹配结果的**头部**算起，没有 `tail` 参数。匹配事件多时，
+`limit=500` 只会返回最旧的 500 条，永远够不到刚追加的回复。实测「插件」会话
+`types=["assistant/message","user/message","turn/end"]` 有 1073 条匹配，
+首窗只覆盖到 seq≈3010，而新回复在 seq 6814/6828 —— 这正是第一次端到端
+检测脚本误报「无模型回复」的原因（不是投递失败，是读窗错了）。
+
+正确姿势是两段式、纯只读、无副作用：
+
+1. 发一次 `limit=1` 的 read，读回 `matchedEvents`（匹配总数）；
+2. 再发 `limit=N, offset=max(0, matchedEvents-N)`，窗口正好落在尾部。
+
+```json
+{"type":"read","scope":"events","types":["assistant/message","user/message","turn/end"],"limit":20,"offset":1053,"maxBytes":2000000}
+```
+
+`offset` 上限 10,000,000，`maxBytes` 上限 2 MiB；窗口 N 取小值（10–20）即可，
+既避开 `maxBytes` 截断，也能一次拿到 `user/message` → `assistant/message`
+→ `turn/end` 的完整回合。
+
+## 真实会话闭环实测（2026-12-13 16:41 起）
+
+链路：`/resolve 插件` → ConPTY resume 绑定 → `/request prompt(mode=submit)`
+→ `/request read` 轮询回复。全程不依赖 Orca、不做屏幕搜索。
+
+- `/resolve 插件` score 0.95、`ambiguous=false`，定位到
+  `session-182002e3-9a81-4ec8-a50d-825d0fab2af4`（写锁 FREE 才能 resume）。
+- submit 返回 `submitState=submitted`、`delivery=inject_channel`。
+- 日志 seq 6805 `agent/inbox/spliced` → 6806 `turn/start`（turn 50）→
+  6811 `user/message` → 6813 `request/header` → 6814 `assistant/message`
+  正文 `E2E-OK` → 6818 `turn/end reason=completed`。
+- 复测 turn 51 同样回 `E2E-OK`（seq 6828），read 用上面的 tail 配方
+  第一次轮询即命中。
+- `request/header` 里 `reasoningEffort` 仍写 `auto`，但装上
+  `dsh-think-effort@0.7.6` 并在 `cordis.patch.yml` 声明 `reasoningEfforts`
+  之后，不再出现 `UNSUPPORTED_REASONING_EFFORT`。
+
+结论：bridge 的 `resolve` / `submit` / `read` 三段在真实桌面版「插件」会话上
+闭环可用。唯一前置条件是会话未被写锁占用、且已用 dsh-tui 绑定出 inject 端点
+（见 `docs/submit-driver.md`）；`read` 不需要绑定，只要磁盘日志在。
 
 ## 已知事实（2026-12-13 实测）
 
