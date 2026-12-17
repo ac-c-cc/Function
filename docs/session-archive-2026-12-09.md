@@ -13,7 +13,7 @@
 | 主通道结论 | `localhost HTTP > fs.watch inbox > Named Pipe` |
 | 路由结论 | `sessionId` 为唯一投递键；模糊名仅解析候选，不自动发送 |
 | 本次追加 | 屏幕模糊搜索实测不可行 → 改为后台多字段加权索引 |
-| 仓库 | `https://github.com/ac-c-cc/Function`（本地 `E:\function\bridge`） |
+| 仓库 | `https://github.com/ac-c-cc/Function`（本地 `E:\function\bridge\repo`） |
 | 首建提交 | `36abdf5 Add cross-agent function bridge and Orca communication guide` |
 | 当前状态 | bridge v1 可用；`submit` / 真删 / purge 仍未实现，明确拒绝 |
 
@@ -293,7 +293,7 @@ resolve 唯一命中 score 0.8046 且审计 +1、sessionId 精确路由、
   对应同名投影文件，不带前缀的也同名）。
 - Python 环境无 `zstandard`、无 zstd CLI，日志解压路径只能做成可选降级。
 
-### 12.2 改动（均在 `bridge/function_bridge/server.py`）
+### 12.2 改动（均在 `repo/function_bridge/server.py`）
 
 1. **title 多级来源**：L1 投影 `rows.title` → L2 `rows.titleInput.first`
    （截断 60 字）→ L3 `meta.json` 等缓存（兼容旧 fixture）→ L4 zstd 日志
