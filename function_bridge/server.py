@@ -23,15 +23,21 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qs, urlparse
 
 try:  # package import (`python -m function_bridge.server`)
     from .submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
     from .read_driver import ReadError, read_session_log
+    from .session_index import (
+        AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
+    )
 except ImportError:  # direct script execution (`python function_bridge/server.py`)
     from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
     from read_driver import ReadError, read_session_log
+    from session_index import (
+        AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
+    )
 
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 ALLOWED_ACTIONS = {"prompt", "delete_session", "query", "status", "read"}
@@ -165,7 +171,18 @@ def utc_now() -> str:
 
 
 class Bridge:
-    def __init__(self, root: Path, dsh_home: Path, token: str) -> None:
+    def __init__(self, root: Path, dsh_home: Path, token: str, *,
+                 session_index: SessionIndex | None = None,
+                 allowed_agents: Iterable[str] | None = None,
+                 read_only_token: str | None = None) -> None:
+        """v1 signature is unchanged: all new arguments are optional.
+
+        ``session_index`` enables the cross-agent metadata layer; without it
+        every v1 endpoint behaves exactly as before. ``allowed_agents`` is a
+        per-agent allowlist (default: DSH only) so a single token can no longer
+        read all five agent histories by default. ``read_only_token`` is a
+        separate credential that grants read/query but never prompt/submit.
+        """
         self.root = root
         self.dsh_home = dsh_home
         self.token = token
@@ -173,6 +190,9 @@ class Bridge:
         self.outbox = root / "outbox"
         self.queue = root / "queue"
         self.audit = root / "audit.jsonl"
+        self.index = session_index
+        self.allowed_agents = frozenset(allowed_agents) if allowed_agents is not None else frozenset({"dsh"})
+        self.read_only_token = read_only_token
         for directory in (self.inbox, self.outbox, self.queue):
             directory.mkdir(parents=True, exist_ok=True)
         # Submit delivery goes through dsh-tui's own injection channel
@@ -433,8 +453,15 @@ class Bridge:
         policy = req["policy"]
         if not isinstance(policy, dict) or not policy.get("idempotencyKey"):
             return "policy.idempotencyKey is required"
-        if target["kind"] in {"session", "any"} and target.get("sessionId") and not SESSION_ID_RE.fullmatch(str(target["sessionId"])):
-            return "invalid sessionId"
+        agent = str(req.get("agent") or "dsh")
+        if agent not in AGENT_IDS:
+            return f"unknown agent: {agent}"
+        if agent == "dsh":
+            if target["kind"] in {"session", "any"} and target.get("sessionId") and not SESSION_ID_RE.fullmatch(str(target["sessionId"])):
+                return "invalid sessionId"
+        else:
+            if target["kind"] in {"session", "any"} and target.get("sessionId") and not id_matches(agent, str(target["sessionId"])):
+                return "invalid sessionId"
         if target["kind"] == "new" and not target.get("workspace"):
             return "workspace is required for target.kind=new"
         return None
@@ -519,9 +546,187 @@ class Bridge:
                     returned=result["returned"], matchedEvents=result["matchedEvents"])
         return "done", result
 
+    def _read_cross_agent(self, req: dict[str, Any], action: dict[str, Any],
+                          agent: str) -> tuple[str, dict[str, Any]]:
+        """Bounded read for non-DSH agents via the session index.
+
+        Fidelity is per-session: a turn-summary agent returns normalised
+        summary events (200, with warnings) and never pretends it has raw
+        messages; metadata-only sessions expose only the metadata scope.
+        """
+        if self.index is None:
+            return "failed", {"error": "index_disabled",
+                              "message": "cross-agent read needs a session index"}
+        if agent not in self.allowed_agents:
+            return "failed", {"error": "agent_not_allowed", "agent": agent}
+
+        raw_id = str(req["target"].get("sessionId") or "")
+        if not raw_id:
+            return "failed", {"error": "bad_request", "message": "read needs a sessionId"}
+        if not id_matches(agent, raw_id):
+            return "failed", {"error": "invalid_sessionId", "agent": agent}
+        record = self.index.get(agent, raw_id)
+        if record is None:
+            return "failed", {"error": "not_found", "agent": agent, "sessionId": raw_id}
+        if record.state == "deleted":
+            return "failed", {"error": "deleted", "agent": agent}
+
+        scope = str(action.get("scope", "summary" if record.fidelity == "turn-summary" else "messages"))
+        supported = list(record.supported_scopes)
+        if scope not in supported:
+            return "failed", {"error": "unsupported_scope", "scope": scope,
+                              "supportedScopes": supported,
+                              "message": "agent/session cannot provide this scope"}
+
+        # maxScanBytes caps how much source text we are willing to parse.
+        try:
+            max_scan = int(action.get("maxScanBytes", 8 * 1024 * 1024))
+        except (TypeError, ValueError):
+            max_scan = 8 * 1024 * 1024
+        max_scan = max(0, min(max_scan, 64 * 1024 * 1024))
+        try:
+            limit = int(action.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        try:
+            offset = int(action.get("offset", 0))
+        except (TypeError, ValueError):
+            offset = 0
+        offset = max(0, min(offset, 10_000_000))
+
+        events: list[dict[str, Any]] = []
+        scanned = 0
+        partial_last_line = False
+        warnings: list[str] = []
+        truncated_by: str | None = None
+        order = str(action.get("order", "head")).lower()
+        if order not in {"head", "tail"}:
+            order = "head"
+
+        locations = [p.location for p in record.parts if p.role in {"primary", "snapshot"}]
+        if not locations:
+            locations = [record.primary_location] if record.primary_location else []
+        for location in locations:
+            path = Path(location)
+            if not path.is_file():
+                continue
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        if scanned >= max_scan:
+                            truncated_by = "scanCap"
+                            break
+                        scanned += len(line.encode("utf-8", errors="replace"))
+                        if not line.strip():
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            partial_last_line = True
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        events.append(self._normalise_agent_event(agent, row, record))
+            except OSError:
+                continue
+            if truncated_by:
+                break
+
+        if partial_last_line:
+            warnings.append("partial_last_line_ignored")
+        if record.fidelity == "turn-summary":
+            warnings.append("summary_only_no_raw_messages")
+
+        if order == "tail":
+            start = max(0, len(events) - offset - limit)
+            end = max(0, len(events) - offset)
+            window = events[start:end]
+        else:
+            window = events[offset:offset + limit]
+        if len(window) < len(events) - offset:
+            truncated_by = truncated_by or "limit"
+
+        result: dict[str, Any] = {
+            "agent": agent,
+            "canonicalSessionId": record.canonical_id,
+            "fidelity": record.fidelity,
+            "bodyAvailable": record.body_available,
+            "readableFields": list(record.readable_fields),
+            "supportedScopes": supported,
+            "source": "agent-ndjson",
+            "location": record.primary_location,
+            "parts": [p.location for p in record.parts],
+            "scope": scope,
+            "order": order,
+            "offset": offset,
+            "returned": len(window),
+            "totalMatched": len(events),
+            "scannedBytes": scanned,
+            "hasMore": truncated_by is not None,
+            "truncatedBy": truncated_by,
+            "partialLastLine": partial_last_line,
+            "warnings": warnings,
+            "events": window,
+        }
+        if scope == "metadata":
+            result["metadata"] = record.to_dict()
+        self._audit("read", requestId=req["id"], sessionId=record.canonical_id,
+                    agent=agent, scope=scope, returned=len(window),
+                    matchedEvents=len(events), fidelity=record.fidelity)
+        return "done", result
+
+    @staticmethod
+    def _normalise_agent_event(agent: str, row: dict[str, Any],
+                               record: Any) -> dict[str, Any]:
+        """Map an agent-specific row to the common event shape.
+
+        DSH-specific vocabularies (``user/message``, ``scope=messages``,
+        ``includeTrash``) never leak upward; callers see ``role`` + ``text``.
+        """
+        event: dict[str, Any] = {
+            "agent": agent,
+            "id": row.get("id") or row.get("message_id"),
+            "role": row.get("role") or row.get("type"),
+            "at": row.get("timestamp") or row.get("message_summary_time"),
+        }
+        if agent == "trae" or record.fidelity == "turn-summary":
+            event["type"] = "summary"
+            event["intent"] = row.get("intent")
+            event["actions"] = row.get("actions") or []
+            event["outcome"] = row.get("outcome")
+            event["learnings"] = row.get("learned") or []
+            return event
+        content = row.get("content")
+        if isinstance(content, list):
+            texts = [part.get("text", "") for part in content
+                     if isinstance(part, dict) and part.get("type") == "text"
+                     and isinstance(part.get("text"), str)]
+            event["text"] = "\n".join(texts)
+        elif isinstance(row.get("text"), str):
+            event["text"] = row["text"]
+        return event
+
     def process(self, req: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         action = req["action"]
         action_type = action["type"]
+        agent = str(req.get("agent") or "dsh")
+
+        # Cross-agent read never goes through _session_rows (DSH-only index).
+        if agent != "dsh" and action_type == "read":
+            return self._read_cross_agent(req, action, agent)
+        # Cross-agent query/resolve also bypasses the DSH-only index.
+        if agent != "dsh" and action_type == "query":
+            if self.index is None:
+                return "failed", {"error": "index_disabled"}
+            if agent not in self.allowed_agents:
+                return "failed", {"error": "agent_not_allowed", "agent": agent}
+            q = action.get("query", {})
+            text = str(q.get("text", "")) if isinstance(q, dict) else str(q)
+            rows = [r.to_dict() for r in self.index.query(
+                agent=agent, query=text, limit=int(q.get("limit", 50)) if isinstance(q, dict) else 50)]
+            return "done", {"candidates": rows, "count": len(rows), "agent": agent}
+
         rows, error = self._session_rows(req)
         # Trashed sessions are outside sessions(); let the read driver find them.
         if action_type == "read" and error == "not_found" and action.get("includeTrash"):
@@ -674,8 +879,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _authorized(self) -> bool:
+        return self._auth_level() is not None
+
+    def _auth_level(self) -> str | None:
+        """Return 'full', 'readonly', or None.
+
+        A separate read-only token can read/query but never prompt/submit or
+        delete. Without one configured, behaviour is exactly v1 (one token).
+        """
         header = self.headers.get("Authorization", "")
-        return header == f"Bearer {self.bridge.token}" or self.headers.get("X-Function-Token") == self.bridge.token
+        supplied = header[7:] if header.startswith("Bearer ") else header
+        supplied = supplied or self.headers.get("X-Function-Token", "")
+        if supplied == self.bridge.token:
+            return "full"
+        if self.bridge.read_only_token and supplied == self.bridge.read_only_token:
+            return "readonly"
+        return None
 
     def _json_body(self) -> Any:
         length = int(self.headers.get("Content-Length", "0"))
@@ -709,6 +928,37 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/sessions":
             self._send(200, {"sessions": self.bridge.sessions()})
             return
+        if parsed.path == "/v2/sessions":
+            bridge = self.bridge
+            if bridge.index is None:
+                self._send(200, {"sessions": [], "agents": [], "index": "disabled"})
+                return
+            params = parse_qs(parsed.query)
+            agent = params.get("agent", [None])[0]
+            workspace = params.get("workspace", [None])[0]
+            query = params.get("query", [None])[0]
+            try:
+                limit = int(params.get("limit", [50])[0])
+            except (TypeError, ValueError):
+                limit = 50
+            allowed = [a for a in AGENT_IDS if a in bridge.allowed_agents]
+            if agent:
+                if agent not in AGENT_IDS:
+                    self._send(400, {"error": "unknown_agent", "agent": agent})
+                    return
+                if agent not in bridge.allowed_agents:
+                    self._send(403, {"error": "agent_not_allowed", "agent": agent})
+                    return
+            rows = [r.to_dict() for r in bridge.index.query(
+                agent=agent, workspace=workspace, query=query, limit=limit)]
+            counts: dict[str, int] = {}
+            for row in bridge.index.query(limit=10000):
+                counts[row.agent] = counts.get(row.agent, 0) + 1
+            agents = [{"agent": a, "sessions": counts.get(a, 0),
+                       "allowed": a in bridge.allowed_agents} for a in AGENT_IDS]
+            self._send(200, {"sessions": rows, "agents": agents,
+                             "index": "enabled", "count": len(rows)})
+            return
         self._send(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
@@ -722,6 +972,25 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(body.get("limit", DEFAULT_LIMIT))
             except (TypeError, ValueError):
                 limit = DEFAULT_LIMIT
+            agent = str(body.get("agent") or "dsh")
+            if agent != "dsh":
+                if agent not in AGENT_IDS:
+                    self._send(400, {"error": "unknown_agent", "agent": agent})
+                    return
+                if self.bridge.index is None:
+                    self._send(200, {"query": str(body.get("query", "")), "candidates": [],
+                                     "count": 0, "ambiguous": False, "agent": agent,
+                                     "index": "disabled"})
+                    return
+                if agent not in self.bridge.allowed_agents:
+                    self._send(403, {"error": "agent_not_allowed", "agent": agent})
+                    return
+                rows = [r.to_dict() for r in self.bridge.index.query(
+                    agent=agent, query=str(body.get("query", "")), limit=limit)]
+                self._send(200, {"query": str(body.get("query", "")), "candidates": rows,
+                                 "count": len(rows), "ambiguous": False, "agent": agent,
+                                 "reason": "index_metadata"})
+                return
             result = self.bridge.resolve(str(body.get("query", "")), body.get("workspace"), limit)
             top = result["candidates"][0] if result["candidates"] else None
             self.bridge._audit(
@@ -742,6 +1011,12 @@ class Handler(BaseHTTPRequestHandler):
             if error:
                 self._send(400, {"error": "bad_request", "message": error})
                 return
+            if self._auth_level() == "readonly":
+                action_type = str((body or {}).get("action", {}).get("type", ""))
+                if action_type not in {"read", "query", "status"}:
+                    self._send(403, {"error": "readonly_token", "action": action_type,
+                                     "message": "read-only token cannot mutate sessions"})
+                    return
             code, ack = self.bridge.accept(body)
             self._send(code, ack)
             return
@@ -754,6 +1029,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--root", type=Path, default=Path.home() / ".function-bridge")
     parser.add_argument("--dsh-home", type=Path, default=Path(os.environ.get("DSH_HOME", Path.home() / ".dsh")))
+    parser.add_argument("--allow-agents", nargs="*", default=None, metavar="AGENT",
+                        help="enable cross-agent index for these agents (default: DSH only)")
     args = parser.parse_args()
 
     token = os.environ.get("FUNCTION_BRIDGE_TOKEN")
@@ -761,7 +1038,23 @@ def main() -> int:
         print("FUNCTION_BRIDGE_TOKEN is required", file=os.sys.stderr)
         return 2
 
-    bridge = Bridge(args.root, args.dsh_home, token)
+    # Cross-agent layer is opt-in via --allow-agents (default: DSH only, no
+    # index). This keeps every v1 behaviour byte-for-byte identical unless the
+    # operator explicitly enables more agents.
+    enable_index = bool(args.allow_agents)
+    session_index = SessionIndex(args.root, args.dsh_home) if enable_index else None
+    if session_index is not None:
+        session_index.load()
+        stats = session_index.refresh()
+        session_index.save()
+        print(f"session index: {stats} -> {len(session_index.records)} records")
+
+    bridge = Bridge(
+        args.root, args.dsh_home, token,
+        session_index=session_index,
+        allowed_agents=args.allow_agents,
+        read_only_token=os.environ.get("FUNCTION_BRIDGE_READONLY_TOKEN"),
+    )
     Handler.bridge = bridge
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"function-bridge listening on http://{args.host}:{args.port}")

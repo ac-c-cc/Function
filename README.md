@@ -281,3 +281,4 @@ endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
 - [2026-12-09 会话归档（仅限此次搭建）](docs/session-archive-2026-12-09.md)
 - [submit driver：把 prompt 送进 dsh-tui](docs/submit-driver.md)
 - [read action 的设计取舍](docs/read-action.md)
+- [跨 Agent 会话记录统一访问（P0）](docs/cross-agent-access.md)

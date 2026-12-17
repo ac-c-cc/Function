@@ -56,6 +56,58 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status, "failed")
         self.assertEqual(result["error"], "needs_human_confirm")
 
+    def test_validate_agent_field(self) -> None:
+        request = {
+            "version": 1,
+            "id": "req-agent",
+            "ts": "now",
+            "from": {"agent": "workbuddy"},
+            "auth": {"token": "token"},
+            "agent": "workbuddy",
+            "target": {"kind": "session", "sessionId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
+            "action": {"type": "read", "scope": "summary"},
+            "policy": {"idempotencyKey": "req-agent"},
+        }
+        self.assertIsNone(self.bridge.validate(request))
+        request["agent"] = "nonesuch"
+        self.assertIn("unknown agent", self.bridge.validate(request) or "")
+        request["agent"] = "trae"
+        request["target"]["sessionId"] = "not-a-24hex"
+        self.assertEqual(self.bridge.validate(request), "invalid sessionId")
+
+    def test_cross_agent_read_without_index_is_disabled(self) -> None:
+        request = {
+            "version": 1,
+            "id": "req-cross",
+            "ts": "now",
+            "from": {"agent": "workbuddy"},
+            "auth": {"token": "token"},
+            "agent": "workbuddy",
+            "target": {"kind": "session", "sessionId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
+            "action": {"type": "read"},
+            "policy": {"idempotencyKey": "req-cross"},
+        }
+        status, result = self.bridge.process(request)
+        self.assertEqual(status, "failed")
+        self.assertEqual(result["error"], "index_disabled")
+
+    def test_v1_read_shape_unchanged(self) -> None:
+        # Default agent is DSH; no 'agent' field -> exactly the v1 path.
+        request = {
+            "version": 1,
+            "id": "req-v1",
+            "ts": "now",
+            "from": {"agent": "workbuddy"},
+            "auth": {"token": "token"},
+            "target": {"kind": "session", "sessionId": "session-11111111-1111-1111-1111-111111111111"},
+            "action": {"type": "read", "scope": "summary"},
+            "policy": {"idempotencyKey": "req-v1"},
+        }
+        status, result = self.bridge.process(request)
+        self.assertEqual(status, "done")
+        self.assertIn("totalEvents", result)
+        self.assertNotIn("agent", result)  # v1 response gains no new field
+
 
 if __name__ == "__main__":
     unittest.main()
