@@ -30,7 +30,7 @@ E:/function/bridge/database/
 
 会话身份仍是 `(agent, canonicalId)`；缓存文件名就是 canonical id，标题永不作键。`meta.json` 内容是 `SessionRecord.to_dict()` 的数组，与 `/v2/sessions` 返回的字段完全一致，所以「库里是什么」和「接口给什么」不会有第二套格式。
 
-## 三条写入策略
+## 四条写入策略
 
 ### 1. 访问时优先走数据库
 
