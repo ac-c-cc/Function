@@ -82,6 +82,15 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 - **懒唤醒 + 观察窗口**：停止后任意 HTTP 访问会经 `note_activity()` → `ensure_running()` 重新拉起 watcher（`launch_watch_rearmed`）。唤醒后保留 `rearm_grace`（默认 30 秒）观察窗口，窗口内即使无 agent 也不立即停止——否则「刚唤醒、agent 随后启动」会被漏掉。窗口内检测到 launch 即回到正常生命周期；窗口到期仍无 agent 则再次自行结束。
 - 停止/唤醒/收尾都在 `ingest-log.jsonl` 留痕：`launch_watch_stopped`、`launch_watch_rearmed`、`agent-exit`；`status()` 另给 `launchWatch` 与 `lastExitIngestAt`。
 
+## 写入安全：跨进程锁 + 唯一临时文件
+
+「`ingest()` 是唯一的全量写者」只约束同一进程内的写路径，不排除另一个进程同时写同一个库：`--ingest-now`、第二个 bridge 实例、手动起的入库进程都可能与常驻服务并存。所有落盘因此共用一套写保护：
+
+- **原子替换**：`_atomic_json()` 先写同目录下的唯一临时名 `.<文件名>.<pid>.<tid>.<uuid8>.tmp`，再 `os.replace()` 覆盖目标文件。临时名必须唯一——固定 `.tmp` 在「服务与 `--ingest-now` 同时写 `meta.json`」时会互相截断。
+- **跨进程建议锁**：库根下的 `.write.lock`，Windows 用 `msvcrt.locking`、POSIX 用 `fcntl.flock`，非阻塞轮询、默认 10 秒超时，超时抛 `TimeoutError`。
+- **持锁范围**：三个写入口 `ingest()`、`update_on_access()`、`refresh_agent()`，覆盖 `meta.json`、`manifest.json` 与 `sessions/*.json`。读路径不取锁：库命中是纯读，`os.replace` 保证读者只会看到完整旧文件或完整新文件，不会读到半截。
+- **超时不阻塞请求**：批量入库超时返回 `{"skipped": "write_locked"}`；访问回写超时把会话留在 `pending`，交给下一次入库重试，不返回半截正文。进程内另有 `_writer_busy` 闸门，同一进程不并行两个写者。
+
 ## 端点与命令
 
 | 入口 | 行为 |
