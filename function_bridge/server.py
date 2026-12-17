@@ -582,6 +582,12 @@ class Bridge:
         if not id_matches(agent, raw_id):
             return "failed", {"error": "invalid_sessionId", "agent": agent}
         record = self.index.get(agent, raw_id)
+        if record is None and self.db is not None:
+            # A session created after the last ingest is not in the index yet;
+            # refresh this one agent on access so a direct id read can find it
+            # and the meta.json is updated on the same access.
+            self.db.refresh_agent(agent)
+            record = self.index.get(agent, raw_id)
         if record is None:
             return "failed", {"error": "not_found", "agent": agent, "sessionId": raw_id}
         if record.state == "deleted":
@@ -628,6 +634,18 @@ class Bridge:
             truncated_by = cached.get("truncatedBy")
             source = "local-database"
             cached_at = cached.get("cachedAt")
+            if max_scan < scanned:
+                # Honor the caller's scan bound on a cache hit too: never
+                # return more body than a source read with the same budget.
+                capped: list[dict[str, Any]] = []
+                used = 0
+                for event in events:
+                    if used >= max_scan:
+                        truncated_by = truncated_by or "scanCap"
+                        break
+                    capped.append(event)
+                    used += len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+                events = capped
         else:
             events, scanned, partial_last_line, truncated_by = collect_events(record, max_scan)
             source = "agent-ndjson"
@@ -890,8 +908,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if self.bridge.db is not None:
-            self.bridge.db.note_activity()
         if parsed.path == "/health":
             self._send(200, {"ok": True, "service": "function-bridge", "at": utc_now(),
                              "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())}})
@@ -899,6 +915,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
             return
+        if self.bridge.db is not None:
+            # Only authenticated business traffic may re-arm the watcher;
+            # /health probes and unauthenticated calls must not wake it.
+            self.bridge.db.note_activity()
         if parsed.path == "/ack":
             request_id = parse_qs(parsed.query).get("id", [None])[0]
             if not request_id:
@@ -954,11 +974,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if self.bridge.db is not None:
-            self.bridge.db.note_activity()
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
             return
+        if self.bridge.db is not None:
+            self.bridge.db.note_activity()
         if parsed.path == "/v2/database/ingest":
             if self.bridge.db is None:
                 self._send(400, {"error": "database_disabled"})

@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -472,6 +473,9 @@ class SessionIndex:
         self.records: dict[tuple[str, str], SessionRecord] = {}
         self._fingerprints: dict[tuple[str, str], tuple[tuple[int, int, int, str], ...]] = {}
         self._tombstones: set[tuple[str, str]] = set()
+        # HTTP request threads read the index while the watcher/ingest thread
+        # refreshes it; every mutation and iteration goes through this lock.
+        self._lock = threading.RLock()
 
     def load(self) -> None:
         if not self.path.is_file():
@@ -499,66 +503,77 @@ class SessionIndex:
             "primaryLocation": "primary_location",
         }
         fields = set(SessionRecord.__dataclass_fields__)
-        for row in doc.get("records", []):
-            if not isinstance(row, dict):
-                continue
-            try:
-                kwargs: dict[str, Any] = {}
-                for key, value in row.items():
-                    name = wire_to_field.get(key, key)
-                    if name in fields and name != "parts":
-                        kwargs[name] = value
-                rec = SessionRecord(**kwargs)
-                rec.parts = [
-                    SessionPart(**{
-                        k: v for k, v in p.items()
-                        if k in set(SessionPart.__dataclass_fields__)
-                    })
-                    for p in row.get("parts", []) if isinstance(p, dict)
-                ]
-                self.records[(rec.agent, rec.canonical_id)] = rec
-                self._fingerprints[(rec.agent, rec.canonical_id)] = tuple(
-                    _fingerprint(p) for p in rec.parts
-                )
-            except (TypeError, ValueError):
-                continue
-        self._tombstones = {
-            (str(t.get("agent")), str(t.get("canonicalId")))
-            for t in doc.get("tombstones", []) if isinstance(t, dict)
-        }
+        with self._lock:
+            for row in doc.get("records", []):
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    kwargs: dict[str, Any] = {}
+                    for key, value in row.items():
+                        name = wire_to_field.get(key, key)
+                        if name in fields and name != "parts":
+                            kwargs[name] = value
+                    rec = SessionRecord(**kwargs)
+                    rec.parts = [
+                        SessionPart(**{
+                            k: v for k, v in p.items()
+                            if k in set(SessionPart.__dataclass_fields__)
+                        })
+                        for p in row.get("parts", []) if isinstance(p, dict)
+                    ]
+                    self.records[(rec.agent, rec.canonical_id)] = rec
+                    self._fingerprints[(rec.agent, rec.canonical_id)] = tuple(
+                        _fingerprint(p) for p in rec.parts
+                    )
+                except (TypeError, ValueError):
+                    continue
+            self._tombstones = {
+                (str(t.get("agent")), str(t.get("canonicalId")))
+                for t in doc.get("tombstones", []) if isinstance(t, dict)
+            }
 
     def refresh(self, agents: Iterable[str] | None = None) -> dict[str, Any]:
-        """Re-enumerate selected agents, keeping tombstones for vanished ids."""
+        """Re-enumerate selected agents, keeping tombstones for vanished ids.
+
+        Enumeration (file IO) happens outside the lock; only the in-memory
+        record swap is serialised so request threads never see a half-updated
+        dict and never iterate while it changes.
+        """
         wanted = tuple(agents or AGENT_IDS)
-        seen: set[tuple[str, str]] = set()
-        stats = {"scanned": 0, "added": 0, "updated": 0, "tombstoned": 0, "unchanged": 0}
+        enumerated: dict[str, list[SessionRecord]] = {}
         for agent in wanted:
-            rows = enumerate_dsh(self.home) if agent == "dsh" else self._enumerate_agent(agent)
-            for rec in rows:
-                key = (agent, rec.canonical_id)
-                seen.add(key)
-                fp = tuple(_fingerprint(p) for p in rec.parts)
-                old_fp = self._fingerprints.get(key)
-                if key in self._tombstones:
-                    self._tombstones.discard(key)
+            enumerated[agent] = (enumerate_dsh(self.home) if agent == "dsh"
+                                 else self._enumerate_agent(agent))
+        stats = {"scanned": 0, "added": 0, "updated": 0, "tombstoned": 0, "unchanged": 0}
+        with self._lock:
+            seen: set[tuple[str, str]] = set()
+            for agent in wanted:
+                rows = enumerated.get(agent, [])
+                for rec in rows:
+                    key = (agent, rec.canonical_id)
+                    seen.add(key)
+                    fp = tuple(_fingerprint(p) for p in rec.parts)
+                    old_fp = self._fingerprints.get(key)
+                    if key in self._tombstones:
+                        self._tombstones.discard(key)
+                        self.records[key] = rec
+                        self._fingerprints[key] = fp
+                        stats["added"] += 1
+                        continue
+                    if key in self.records and old_fp == fp:
+                        stats["unchanged"] += 1
+                        continue
+                    existed = key in self.records
                     self.records[key] = rec
                     self._fingerprints[key] = fp
-                    stats["added"] += 1
-                    continue
-                if key in self.records and old_fp == fp:
-                    stats["unchanged"] += 1
-                    continue
-                existed = key in self.records
-                self.records[key] = rec
-                self._fingerprints[key] = fp
-                stats["updated" if existed else "added"] += 1
-            stats["scanned"] += len(rows)
-        for key in list(self.records):
-            if key[0] in wanted and key not in seen:
-                del self.records[key]
-                self._fingerprints.pop(key, None)
-                self._tombstones.add(key)
-                stats["tombstoned"] += 1
+                    stats["updated" if existed else "added"] += 1
+                stats["scanned"] += len(rows)
+            for key in list(self.records):
+                if key[0] in wanted and key not in seen:
+                    del self.records[key]
+                    self._fingerprints.pop(key, None)
+                    self._tombstones.add(key)
+                    stats["tombstoned"] += 1
         return stats
 
     def _enumerate_agent(self, agent: str) -> list[SessionRecord]:
@@ -574,24 +589,48 @@ class SessionIndex:
     def save(self) -> None:
         """Atomic snapshot write (single writer; readers only see whole files)."""
         self.root.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            records = [r.to_dict() for r in self.records.values()]
+            tombstones = [{"agent": a, "canonicalId": c}
+                          for a, c in sorted(self._tombstones)]
         doc = {
             "version": 1,
             "savedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "records": [r.to_dict() for r in self.records.values()],
-            "tombstones": [
-                {"agent": a, "canonicalId": c} for a, c in sorted(self._tombstones)
-            ],
+            "records": records,
+            "tombstones": tombstones,
         }
-        temp = self.path.with_suffix(".json.tmp")
+        temp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         temp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp, self.path)
+
+    # ---- thread-safe bulk helpers (used by LocalDatabase) -------------------
+
+    def put_record(self, rec: SessionRecord) -> None:
+        with self._lock:
+            key = (rec.agent, rec.canonical_id)
+            self.records[key] = rec
+            self._fingerprints[key] = tuple(_fingerprint(p) for p in rec.parts)
+
+    def set_tombstones(self, tombstones: Iterable[tuple[str, str]]) -> None:
+        with self._lock:
+            self._tombstones = set(tombstones)
+
+    def records_snapshot(self) -> list[SessionRecord]:
+        with self._lock:
+            return list(self.records.values())
+
+    def tombstones_snapshot(self) -> set[tuple[str, str]]:
+        with self._lock:
+            return set(self._tombstones)
 
     def query(self, *, agent: str | None = None, workspace: str | None = None,
               query: str | None = None, limit: int = 50) -> list[SessionRecord]:
         """Pure in-memory metadata filter; never touches source files."""
         q = (query or "").strip().lower()
         out: list[SessionRecord] = []
-        for rec in self.records.values():
+        with self._lock:
+            records = list(self.records.values())
+        for rec in records:
             if rec.state == "deleted":
                 continue
             if agent and rec.agent != agent:
@@ -607,13 +646,14 @@ class SessionIndex:
 
     def get(self, agent: str, session_id: str) -> SessionRecord | None:
         """Exact lookup by canonical id or any alias."""
-        key = (agent, canonical_id(agent, session_id))
-        rec = self.records.get(key)
-        if rec is not None:
-            return rec
-        for rec in self.records.values():
-            if rec.agent == agent and session_id in rec.alias_ids:
+        with self._lock:
+            key = (agent, canonical_id(agent, session_id))
+            rec = self.records.get(key)
+            if rec is not None:
                 return rec
+            for rec in self.records.values():
+                if rec.agent == agent and session_id in rec.alias_ids:
+                    return rec
         return None
 
 

@@ -36,14 +36,14 @@ class DatabaseTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _seed(self, sid, text="hi"):
+    def _seed(self, sid, text="hi", n=3):
         path = self.home / f".workbuddy/projects/proj/{sid}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(json.dumps({
             "type": "message", "sessionId": sid, "cwd": "E:\\p",
             "timestamp": 1700000000000 + i, "role": "user",
             "content": [{"type": "text", "text": f"{text}-{i}"}],
-        }, ensure_ascii=False) for i in range(3)) + "\n", encoding="utf-8")
+        }, ensure_ascii=False) for i in range(n)) + "\n", encoding="utf-8")
         return path
 
     # ---- layout / classification ------------------------------------------
@@ -202,7 +202,6 @@ class DatabaseTests(unittest.TestCase):
             self.assertIn("agent-exit", (self.dbroot / "ingest-log.jsonl").read_text(
                 encoding="utf-8"))
             self.assertTrue(watcher.should_finish())
-            self.assertEqual(self.db.status()["launchWatch"], "disabled")
             self.assertIsNotNone(self.db.status()["lastExitIngestAt"])
         finally:
             local_db.process_snapshot = original_snapshot
@@ -266,6 +265,140 @@ class DatabaseTests(unittest.TestCase):
                "content": [{"type": "text", "text": "hi"}]}
         self.assertEqual(Bridge._normalise_agent_event("workbuddy", row, None),
                          normalise_event("workbuddy", row, "full"))
+
+    def test_cached_hit_respects_max_scan_bytes(self):
+        self.db.ingest(reason="manual")
+        bridge = Bridge(self.home / "bridge", self.home / ".dsh", "token",
+                        session_index=self.index, allowed_agents=["workbuddy"],
+                        local_db=self.db)
+        status, result = bridge.process(self._bridge_request(bridge))
+        self.assertEqual(result["source"], "local-database")
+        self.assertEqual(result["totalMatched"], 3)
+        req = self._bridge_request(bridge)
+        req["id"] = "req-db-cap"
+        req["policy"]["idempotencyKey"] = "req-db-cap"
+        req["action"]["maxScanBytes"] = 10
+        status, capped = bridge.process(req)
+        self.assertEqual(capped["source"], "local-database")
+        self.assertTrue(capped["databaseHit"])
+        self.assertLess(capped["totalMatched"], 3)
+        self.assertEqual(capped["truncatedBy"], "scanCap")
+        self.assertTrue(capped["hasMore"])
+
+    def test_new_session_is_discovered_by_id_on_read(self):
+        self.db.ingest(reason="manual")
+        new_id = "22222222-2222-2222-2222-222222222222"
+        self._seed(new_id, "新会话")
+        bridge = Bridge(self.home / "bridge", self.home / ".dsh", "token",
+                        session_index=self.index, allowed_agents=["workbuddy"],
+                        local_db=self.db)
+        req = self._bridge_request(bridge, sid=new_id)
+        req["id"] = "req-new"
+        req["policy"]["idempotencyKey"] = "req-new"
+        status, result = bridge.process(req)
+        self.assertEqual(status, "done")
+        self.assertEqual(result["source"], "agent-ndjson")
+        self.assertTrue(result["databaseUpdated"])
+        self.assertEqual(result["totalMatched"], 3)
+        meta = json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(
+            encoding="utf-8"))
+        self.assertIn(new_id, [r["canonicalSessionId"] for r in meta["records"]])
+
+    def test_update_on_access_fingerprint_describes_cached_events(self):
+        self.db.ingest(reason="manual")
+        rec = self.index.get("workbuddy", UUID)
+        events, scanned, partial, truncated = collect_events(rec)
+        self._seed(UUID, "并发改写", n=4)  # source changes before write-back
+        ok = self.db.update_on_access("workbuddy", rec, events, scanned=scanned,
+                                      partial=partial, truncated=truncated)
+        self.assertTrue(ok)
+        newer = self.index.get("workbuddy", UUID)
+        path = self.db.session_path("workbuddy", UUID)
+        self.assertTrue(self.db._cache_stale(newer, path))
+        self.assertEqual(self.db.read_cached("workbuddy", UUID)["events"][0]["text"],
+                         "第一条-0")
+
+    def test_pending_survives_ingest_when_body_still_skipped(self):
+        index2 = SessionIndex(self.home / "bridge2", self.home)
+        db2 = LocalDatabase(self.home / "database2", index2, cache_max_events=2)
+        db2.ensure_layout()
+        db2.ingest(reason="manual")
+        rec = index2.get("workbuddy", UUID)
+        events, scanned, partial, truncated = collect_events(rec)
+        self.assertFalse(db2.update_on_access("workbuddy", rec, events, scanned=scanned))
+        self.assertEqual(db2.pending_count(), 1)
+        stats = db2.ingest(reason="manual")
+        self.assertEqual(stats["bodySkipped"], 1)
+        self.assertEqual(db2.pending_count(), 1)
+        self.assertEqual(db2.status()["skipMarkers"], 1)
+
+    def test_skip_marker_avoids_rescanning_unchanged_body(self):
+        index2 = SessionIndex(self.home / "bridge3", self.home)
+        db2 = LocalDatabase(self.home / "database3", index2, cache_max_events=1)
+        db2.ensure_layout()
+        original = local_db.collect_events
+        calls = []
+
+        def counting(record, *args, **kwargs):
+            calls.append(record.canonical_id)
+            return original(record, *args, **kwargs)
+
+        local_db.collect_events = counting
+        try:
+            db2.ingest(reason="manual")
+            self.assertEqual(len(calls), 1)
+            stats = db2.ingest(reason="manual")
+            self.assertEqual(len(calls), 1)  # marker hit: no rescan
+            self.assertEqual(stats["bodySkipped"], 1)
+            self._seed(UUID, "改动后", n=4)  # fingerprint changes
+            db2.ingest(reason="manual")
+            self.assertEqual(len(calls), 2)
+        finally:
+            local_db.collect_events = original
+
+    def test_collect_events_malformed_middle_line_is_not_partial_tail(self):
+        self.index.refresh(agents=["workbuddy"])
+        rec = self.index.get("workbuddy", UUID)
+        path = Path(rec.primary_location)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join([lines[0], "{broken", lines[1], lines[2]]) + "\n",
+                        encoding="utf-8")
+        events, scanned, partial, truncated = collect_events(rec)
+        self.assertEqual(len(events), 3)
+        self.assertFalse(partial)
+        path.write_text("\n".join(lines) + "\n{broken", encoding="utf-8")
+        events, scanned, partial, truncated = collect_events(rec)
+        self.assertEqual(len(events), 3)
+        self.assertTrue(partial)
+
+    def test_concurrent_rearm_starts_only_one_thread(self):
+        self.db.ingest(reason="manual")
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60,
+                                         tick=5, rearm_grace=5.0)
+            watcher._finished = True
+            results = []
+            barrier = threading.Barrier(8)
+
+            def call():
+                barrier.wait()
+                results.append(watcher.ensure_running())
+
+            threads = [threading.Thread(target=call) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3)
+            self.assertEqual(results.count(True), 1)
+            self.assertEqual(self.db.launch_watch, "running")
+            watcher.stop()
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
 
     # ---- Bridge wiring -----------------------------------------------------
 
@@ -365,9 +498,14 @@ class DatabaseEndpointTests(unittest.TestCase):
         self.assertEqual(payload["reason"], "manual")
 
     def test_health_still_needs_no_token(self):
+        self.db.last_activity = 0
         code, payload = self._call("/health", token=None)
         self.assertEqual(code, 200)
         self.assertTrue(payload["ok"])
+        self.assertEqual(self.db.last_activity, 0)  # /health must not re-arm
+        code, _ = self._call("/v2/database/status")
+        self.assertEqual(code, 200)
+        self.assertGreater(self.db.last_activity, 0)
 
 
 if __name__ == "__main__":

@@ -43,9 +43,11 @@ import json
 import os
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from .session_index import AGENT_IDS, SessionIndex, SessionPart, SessionRecord, _fingerprint
 
@@ -182,9 +184,67 @@ def utc_now() -> str:
 
 def _atomic_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, path)
+    # Unique temp name: a fixed ".tmp" collides when two processes (e.g. a
+    # live server and --ingest-now) write the same database concurrently.
+    temp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+
+@contextmanager
+def _database_write_lock(root: Path, timeout: float = 10.0) -> Iterator[None]:
+    """Cross-process advisory lock for writers of one database directory.
+
+    ``--ingest-now`` (or a second server) must not write ``meta.json`` /
+    ``manifest.json`` at the same time as the live process. Raises
+    ``TimeoutError`` when the lock cannot be taken within ``timeout`` seconds.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".write.lock"
+    handle = lock_path.open("a+b")
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise TimeoutError("database write lock busy")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
 
 
 def normalise_event(agent: str, row: dict[str, Any], fidelity: str = "full") -> dict[str, Any]:
@@ -219,7 +279,13 @@ def normalise_event(agent: str, row: dict[str, Any], fidelity: str = "full") -> 
 
 def collect_events(record: SessionRecord, max_scan_bytes: int = DEFAULT_CACHE_SCAN_CAP
                    ) -> tuple[list[dict[str, Any]], int, bool, str | None]:
-    """Read + normalise a session's NDJSON parts (bounded, on miss/ingest only)."""
+    """Read + normalise a session's NDJSON parts (bounded, on miss/ingest only).
+
+    The scan budget is enforced while reading, so one oversized line cannot
+    blow past ``max_scan_bytes``. A malformed *middle* line is skipped without
+    being reported as a partial last line; only a malformed tail counts as
+    ``partial_last_line``.
+    """
     events: list[dict[str, Any]] = []
     scanned = 0
     partial_last_line = False
@@ -233,21 +299,45 @@ def collect_events(record: SessionRecord, max_scan_bytes: int = DEFAULT_CACHE_SC
             continue
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if scanned >= max_scan_bytes:
-                        truncated_by = "scanCap"
+                malformed_tail = False
+                while True:
+                    remaining = max_scan_bytes - scanned
+                    if remaining <= 0:
+                        # Budget exhausted: only truncated when content remains.
+                        if handle.readline(1):
+                            truncated_by = "scanCap"
                         break
-                    scanned += len(line.encode("utf-8", errors="replace"))
-                    if not line.strip():
+                    line = handle.readline(remaining + 1)
+                    if not line:
+                        break
+                    line_bytes = len(line.encode("utf-8", errors="replace"))
+                    cut_by_budget = line_bytes > remaining and not line.endswith("\n")
+                    if cut_by_budget:
+                        # A line longer than the remaining budget. It may still
+                        # be the complete final line without a trailing newline.
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            scanned += line_bytes
+                            truncated_by = "scanCap"
+                            break
+                    elif not line.strip():
+                        scanned += line_bytes
                         continue
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        partial_last_line = True
-                        continue
+                    else:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            scanned += line_bytes
+                            malformed_tail = True
+                            continue
+                    scanned += line_bytes
+                    malformed_tail = False
                     if not isinstance(row, dict):
                         continue
                     events.append(normalise_event(record.agent, row, record.fidelity))
+                if malformed_tail and truncated_by is None:
+                    partial_last_line = True
         except OSError:
             continue
         if truncated_by:
@@ -272,15 +362,18 @@ class LocalDatabase:
         self.cache_scan_cap = max(0, cache_scan_cap)
         self.manifest_path = self.root / "manifest.json"
         self.log_path = self.root / "ingest-log.jsonl"
+        self.watch_log_path = self.root / "watch-log.jsonl"
         self._lock = threading.Lock()
         self._pending: set[tuple[str, str]] = set()
+        self._skips: dict[tuple[str, str], dict[str, Any]] = {}
+        self._skips_loaded = False
         self._dirty = True
         self._writer_busy = False
         self.last_activity = 0.0            # epoch of last HTTP request (0 = never)
         self.last_ingest_at = 0.0
         self.ingest_count = 0
         self.trigger_config: dict[str, Any] = {"mode": "on-agent-launch"}
-        self.launch_watch = "disabled"      # disabled | running | stopped-no-agents
+        self.launch_watch = "disabled"      # disabled | running | stopped | stopped-no-agents
         self.last_exit_ingest_at: str | None = None
         self._on_activity: Callable[[], None] | None = None
 
@@ -344,9 +437,7 @@ class LocalDatabase:
                                       if k in set(SessionPart.__dataclass_fields__)})
                         for p in row.get("parts", []) if isinstance(p, dict)
                     ]
-                    key = (rec.agent, rec.canonical_id)
-                    self.index.records[key] = rec
-                    self.index._fingerprints[key] = tuple(_fingerprint(p) for p in rec.parts)
+                    self.index.put_record(rec)
                 except (TypeError, ValueError):
                     continue
             loaded = True
@@ -355,10 +446,10 @@ class LocalDatabase:
         except (OSError, ValueError):
             doc = {}
         if isinstance(doc, dict):
-            self.index._tombstones = {
+            self.index.set_tombstones({
                 (str(t.get("agent")), str(t.get("canonicalId")))
                 for t in doc.get("tombstones", []) if isinstance(t, dict)
-            }
+            })
             stamp = doc.get("lastIngestAt")
             if isinstance(stamp, str):
                 try:
@@ -368,7 +459,74 @@ class LocalDatabase:
                     pass
             self.ingest_count = int(doc.get("ingestCount", 0) or 0)
             self._dirty = not bool(doc.get("lastIngestAt"))
+        self._load_skips()
         return loaded
+
+    # ---- skip markers -------------------------------------------------------
+    # An uncacheable body (too many events / scanCap / partial tail) is never
+    # cached, so without a marker every bulk ingest would re-read up to
+    # ``cache_scan_cap`` bytes of the same file again. The marker remembers the
+    # fingerprint it failed on; unchanged fingerprints are skipped for free.
+
+    def _skips_path(self, agent: str) -> Path:
+        return self.agent_dir(agent) / "skips.json"
+
+    def _load_skips(self) -> None:
+        skips: dict[tuple[str, str], dict[str, Any]] = {}
+        for agent in AGENT_IDS:
+            path = self._skips_path(agent)
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rows = doc.get("skips", {}) if isinstance(doc, dict) else {}
+            if not isinstance(rows, dict):
+                continue
+            for cid, marker in rows.items():
+                if isinstance(marker, dict):
+                    skips[(agent, str(cid))] = marker
+        with self._lock:
+            self._skips = skips
+            self._skips_loaded = True
+
+    def _ensure_skips_loaded(self) -> None:
+        if not self._skips_loaded:
+            self._load_skips()
+
+    def _save_skips_locked(self, agent: str) -> None:
+        rows = {cid: marker for (a, cid), marker in self._skips.items()
+                if a == agent}
+        _atomic_json(self._skips_path(agent), {
+            "agent": agent,
+            "updatedAt": utc_now(),
+            "count": len(rows),
+            "skips": rows,
+        })
+
+    def _set_skip(self, rec: SessionRecord, reason: str,
+                  events: int, scanned: int) -> None:
+        self._ensure_skips_loaded()
+        with self._lock:
+            self._skips[(rec.agent, rec.canonical_id)] = {
+                "fingerprint": [list(_fingerprint(p)) for p in rec.parts],
+                "reason": reason,
+                "events": events,
+                "scannedBytes": scanned,
+                "at": utc_now(),
+            }
+            try:
+                self._save_skips_locked(rec.agent)
+            except OSError:
+                pass
+
+    def _clear_skip(self, agent: str, session_id: str) -> None:
+        self._ensure_skips_loaded()
+        with self._lock:
+            if self._skips.pop((agent, session_id), None) is not None:
+                try:
+                    self._save_skips_locked(agent)
+                except OSError:
+                    pass
 
     def read_cached(self, agent: str, session_id: str) -> dict[str, Any] | None:
         """Read a cached body WITHOUT touching the agent's source storage."""
@@ -425,7 +583,7 @@ class LocalDatabase:
         """
         wanted = set(agents) if agents is not None else set(AGENT_IDS)
         grouped: dict[str, list[dict[str, Any]]] = {agent: [] for agent in wanted}
-        for rec in self.index.records.values():
+        for rec in self.index.records_snapshot():
             if rec.agent in grouped:
                 grouped[rec.agent].append(rec.to_dict())
         counts: dict[str, int] = {}
@@ -439,7 +597,24 @@ class LocalDatabase:
             })
             counts[agent] = len(rows)
         self._prune_sessions(grouped, agents=wanted)
+        self._prune_skips(grouped, agents=wanted)
         return counts
+
+    def _prune_skips(self, grouped: dict[str, list[dict[str, Any]]],
+                     agents: set[str]) -> None:
+        self._ensure_skips_loaded()
+        for agent in agents:
+            live = {r.get("canonicalSessionId") for r in grouped.get(agent, [])}
+            with self._lock:
+                stale = [key for key in self._skips
+                         if key[0] == agent and key[1] not in live]
+                for key in stale:
+                    self._skips.pop(key, None)
+                if stale:
+                    try:
+                        self._save_skips_locked(agent)
+                    except OSError:
+                        pass
 
     def _prune_sessions(self, grouped: dict[str, list[dict[str, Any]]],
                         agents: set[str] | None = None) -> None:
@@ -472,78 +647,107 @@ class LocalDatabase:
                 return {"skipped": "ingest_in_progress"}
             self._writer_busy = True
         try:
-            started = time.time()
-            wanted = tuple(agents or AGENT_IDS)
-            stats = self.index.refresh(agents=wanted)
-            counts = self.save_meta()
-            cached = 0
-            skipped = 0
-            for rec in self.index.records.values():
-                if rec.agent not in wanted or rec.agent == "dsh":
-                    continue
-                # Cache by fidelity, NOT body_available: a turn-summary agent
-                # (TRAE) has no raw messages but its normalised summary events
-                # are exactly what a read should return from the database.
-                if rec.fidelity in {"none", "metadata"}:
-                    continue
-                path = self.session_path(rec.agent, rec.canonical_id)
-                if path.is_file() and not force_body and not self._cache_stale(rec, path):
-                    continue
-                events, scanned, partial, truncated = collect_events(rec, self.cache_scan_cap)
-                if len(events) > self.cache_max_events or truncated == "scanCap" or partial:
-                    # Never cache a partial body: a cache hit must not silently
-                    # look like a complete answer. The live read fallback still
-                    # serves the full (bounded) source.
-                    skipped += 1
-                    continue
-                _atomic_json(path, {
-                    "agent": rec.agent,
-                    "canonicalSessionId": rec.canonical_id,
-                    "fidelity": rec.fidelity,
-                    "cachedAt": utc_now(),
-                    "partsFingerprint": [list(_fingerprint(p)) for p in rec.parts],
-                    "scannedBytes": scanned,
-                    "partialLastLine": partial,
-                    "truncatedBy": truncated,
-                    "events": events,
-                })
-                cached += 1
-            now = time.time()
-            self.last_ingest_at = now
-            self.ingest_count += 1
-            manifest = {
-                "version": VERSION,
-                "database": str(self.root),
-                "classification": "by-agent-directory",
-                "agents": counts,
-                "totalRecords": sum(counts.values()),
-                "bodyCachePolicy": "ndjson-agents-only",
-                "cacheMaxEvents": self.cache_max_events,
-                "trigger": dict(self.trigger_config),
-                "lastIngestAt": utc_now(),
-                "ingestCount": self.ingest_count,
-                "lastStats": {**stats, "bodyCached": cached, "bodySkipped": skipped,
-                              "reason": reason, "detected": signals},
-                "tombstones": [
-                    {"agent": a, "canonicalId": c}
-                    for a, c in sorted(self.index._tombstones)
-                ],
-            }
-            _atomic_json(self.manifest_path, manifest)
-            with self.log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({
-                    "at": utc_now(), "reason": reason, "durationMs": round((now - started) * 1000, 1),
-                    "refresh": stats, "bodyCached": cached, "bodySkipped": skipped,
-                    "agents": counts, "detected": signals,
-                }, ensure_ascii=False) + "\n")
-            with self._lock:
-                self._pending.clear()
-                self._dirty = False
-            return {**stats, "bodyCached": cached, "bodySkipped": skipped,
-                    "agents": counts, "reason": reason, "detected": signals}
+            try:
+                with _database_write_lock(self.root):
+                    return self._ingest_locked(reason=reason, agents=agents,
+                                               force_body=force_body,
+                                               signals=signals)
+            except TimeoutError:
+                return {"skipped": "write_locked"}
         finally:
             with self._lock:
                 self._writer_busy = False
+
+    def _ingest_locked(self, *, reason: str, agents: Iterable[str] | None,
+                       force_body: bool, signals: list[str]) -> dict[str, Any]:
+        started = time.time()
+        wanted = tuple(agents or AGENT_IDS)
+        self._ensure_skips_loaded()
+        stats = self.index.refresh(agents=wanted)
+        counts = self.save_meta()
+        cached = 0
+        skipped = 0
+        still_pending: set[tuple[str, str]] = set()
+        for rec in self.index.records_snapshot():
+            if rec.agent not in wanted or rec.agent == "dsh":
+                continue
+            # Cache by fidelity, NOT body_available: a turn-summary agent
+            # (TRAE) has no raw messages but its normalised summary events
+            # are exactly what a read should return from the database.
+            if rec.fidelity in {"none", "metadata"}:
+                continue
+            key = (rec.agent, rec.canonical_id)
+            path = self.session_path(rec.agent, rec.canonical_id)
+            if path.is_file() and not force_body and not self._cache_stale(rec, path):
+                continue
+            fingerprint = [list(_fingerprint(p)) for p in rec.parts]
+            marker = self._skips.get(key)
+            if (not force_body and marker is not None
+                    and marker.get("fingerprint") == fingerprint):
+                # Same uncacheable body as last time: do not re-read it.
+                skipped += 1
+                still_pending.add(key)
+                continue
+            events, scanned, partial, truncated = collect_events(rec, self.cache_scan_cap)
+            if len(events) > self.cache_max_events or truncated == "scanCap" or partial:
+                # Never cache a partial body: a cache hit must not silently
+                # look like a complete answer. The live read fallback still
+                # serves the full (bounded) source.
+                skipped += 1
+                still_pending.add(key)
+                reason_code = ("events" if len(events) > self.cache_max_events
+                               else "scanCap" if truncated == "scanCap" else "partial")
+                self._set_skip(rec, reason_code, len(events), scanned)
+                continue
+            self._clear_skip(rec.agent, rec.canonical_id)
+            _atomic_json(path, {
+                "agent": rec.agent,
+                "canonicalSessionId": rec.canonical_id,
+                "fidelity": rec.fidelity,
+                "cachedAt": utc_now(),
+                "partsFingerprint": fingerprint,
+                "scannedBytes": scanned,
+                "partialLastLine": partial,
+                "truncatedBy": truncated,
+                "events": events,
+            })
+            cached += 1
+        now = time.time()
+        self.last_ingest_at = now
+        self.ingest_count += 1
+        manifest = {
+            "version": VERSION,
+            "database": str(self.root),
+            "classification": "by-agent-directory",
+            "agents": counts,
+            "totalRecords": sum(counts.values()),
+            "bodyCachePolicy": "ndjson-agents-only",
+            "cacheMaxEvents": self.cache_max_events,
+            "trigger": dict(self.trigger_config),
+            "lastIngestAt": utc_now(),
+            "ingestCount": self.ingest_count,
+            "lastStats": {**stats, "bodyCached": cached, "bodySkipped": skipped,
+                          "reason": reason, "detected": signals},
+            "tombstones": [
+                {"agent": a, "canonicalId": c}
+                for a, c in sorted(self.index.tombstones_snapshot())
+            ],
+        }
+        _atomic_json(self.manifest_path, manifest)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "at": utc_now(), "reason": reason, "durationMs": round((now - started) * 1000, 1),
+                "refresh": stats, "bodyCached": cached, "bodySkipped": skipped,
+                "agents": counts, "detected": signals,
+            }, ensure_ascii=False) + "\n")
+        with self._lock:
+            # Bodies skipped again stay pending (status.pending reflects that
+            # they are still uncached); pending keys for agents not touched by
+            # this ingest are preserved.
+            self._pending = {k for k in self._pending if k[0] not in wanted} | still_pending
+            self._dirty = False
+        return {**stats, "bodyCached": cached, "bodySkipped": skipped,
+                "agents": counts, "reason": reason, "detected": signals}
 
     def _cache_stale(self, rec: SessionRecord, path: Path) -> bool:
         try:
@@ -555,6 +759,14 @@ class LocalDatabase:
     def _log(self, row: dict[str, Any]) -> None:
         try:
             with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _log_watch(self, row: dict[str, Any]) -> None:
+        """Watcher lifecycle events go to their own log, not ingest-log."""
+        try:
+            with self.watch_log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
             pass
@@ -586,6 +798,10 @@ class LocalDatabase:
             with self._lock:
                 self._pending.add(key)
                 self._dirty = True
+            if agent != "dsh":
+                reason_code = ("events" if len(events) > self.cache_max_events
+                               else "scanCap" if truncated == "scanCap" else "partial")
+                self._set_skip(rec, reason_code, len(events), scanned)
             return False
         with self._lock:
             if self._writer_busy:
@@ -594,34 +810,72 @@ class LocalDatabase:
                 return False
             self._writer_busy = True
         try:
-            stats = self.index.refresh(agents=[agent])
-            self.save_meta(agents=[agent])
-            current = self.index.get(agent, rec.canonical_id) or rec
-            _atomic_json(self.session_path(agent, rec.canonical_id), {
-                "agent": agent,
-                "canonicalSessionId": rec.canonical_id,
-                "fidelity": current.fidelity,
-                "cachedAt": utc_now(),
-                "cachedBy": "on-access",
-                "partsFingerprint": [list(_fingerprint(p)) for p in current.parts],
-                "scannedBytes": scanned,
-                "partialLastLine": partial,
-                "truncatedBy": truncated,
-                "events": events,
-            })
-            self.last_ingest_at = time.time()
-            self._log({"at": utc_now(), "reason": "on-access", "agent": agent,
-                       "sessionId": rec.canonical_id, "events": len(events),
-                       "refresh": stats})
-            self._touch_manifest(
-                lastIngestAt=utc_now(),
-                lastOnAccess=utc_now(),
-                lastStats={"reason": "on-access", "agent": agent,
-                           "sessionId": rec.canonical_id, **stats},
-            )
+            try:
+                with _database_write_lock(self.root):
+                    self._ensure_skips_loaded()
+                    stats = self.index.refresh(agents=[agent])
+                    self.save_meta(agents=[agent])
+                    _atomic_json(self.session_path(agent, rec.canonical_id), {
+                        "agent": agent,
+                        "canonicalSessionId": rec.canonical_id,
+                        "fidelity": rec.fidelity,
+                        "cachedAt": utc_now(),
+                        "cachedBy": "on-access",
+                        # Fingerprint of the parts the events were actually
+                        # read from. Using a newer refresh snapshot here would
+                        # pair new fingerprints with old events and make the
+                        # stale cache look fresh forever.
+                        "partsFingerprint": [list(_fingerprint(p)) for p in rec.parts],
+                        "scannedBytes": scanned,
+                        "partialLastLine": partial,
+                        "truncatedBy": truncated,
+                        "events": events,
+                    })
+                    self._clear_skip(agent, rec.canonical_id)
+                    self.last_ingest_at = time.time()
+                    self._log({"at": utc_now(), "reason": "on-access", "agent": agent,
+                               "sessionId": rec.canonical_id, "events": len(events),
+                               "refresh": stats})
+                    self._touch_manifest(
+                        lastIngestAt=utc_now(),
+                        lastOnAccess=utc_now(),
+                        lastStats={"reason": "on-access", "agent": agent,
+                                   "sessionId": rec.canonical_id, **stats},
+                    )
+                    with self._lock:
+                        self._pending.discard(key)
+                    return True
+            except TimeoutError:
+                with self._lock:
+                    self._pending.add(key)
+                    self._dirty = True
+                return False
+        finally:
             with self._lock:
-                self._pending.discard(key)
-            return True
+                self._writer_busy = False
+
+    def refresh_agent(self, agent: str) -> dict[str, Any] | None:
+        """Refresh one agent on an access miss (e.g. a brand-new session).
+
+        Shares the single-writer gate and the cross-process lock with
+        ``ingest``/``update_on_access``; returns None when another writer is
+        busy (the caller falls back to whatever the index already has).
+        """
+        if agent not in AGENT_IDS:
+            return None
+        with self._lock:
+            if self._writer_busy:
+                return None
+            self._writer_busy = True
+        try:
+            try:
+                with _database_write_lock(self.root):
+                    self._ensure_skips_loaded()
+                    stats = self.index.refresh(agents=[agent])
+                    self.save_meta(agents=[agent])
+                    return stats
+            except TimeoutError:
+                return None
         finally:
             with self._lock:
                 self._writer_busy = False
@@ -647,6 +901,7 @@ class LocalDatabase:
             "totalRecords": sum(counts.values()),
             "bodyCacheFiles": body_files,
             "pending": self.pending_count(),
+            "skipMarkers": len(self._skips),
             "lastIngestAt": datetime.fromtimestamp(self.last_ingest_at, timezone.utc
                                                    ).isoformat().replace("+00:00", "Z")
                            if self.last_ingest_at else None,
@@ -699,6 +954,7 @@ class AgentLaunchWatcher:
         self._stop = threading.Event()
         self._finished = False
         self._thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.RLock()
 
     def detect(self) -> tuple[list[str], list[str]]:
         """Return (launched, exited) agents since the previous snapshot."""
@@ -725,20 +981,24 @@ class AgentLaunchWatcher:
 
         After a lazy re-arm we keep watching for ``rearm_grace`` seconds even
         with no agent alive: an agent that starts right after the HTTP request
-        must still be seen as a launch.
+        must still be seen as a launch. Pending bodies (uncacheable sessions)
+        do not keep the thread alive: the next agent launch triggers ingest
+        again anyway.
         """
         now = time.time() if now is None else now
-        if self._rearmed_at and now - self._rearmed_at < self.rearm_grace:
-            return False
-        return (not self._active and not self._deferred
-                and not any(self._pids.values()) and self.db.pending_count() == 0)
+        with self._lifecycle_lock:
+            if self._rearmed_at and now - self._rearmed_at < self.rearm_grace:
+                return False
+            return (not self._active and not self._deferred
+                    and not any(self._pids.values()))
 
     def check(self, now: float | None = None) -> dict[str, Any] | None:
         """One watcher tick; returns the last ingest stats or None."""
         now = time.time() if now is None else now
         launched, exited = self.detect()
         if launched:
-            self._rearmed_at = 0.0  # normal lifecycle resumed
+            with self._lifecycle_lock:
+                self._rearmed_at = 0.0  # normal lifecycle resumed
         result: dict[str, Any] | None = None
 
         # 1. Exit: one final ingest for that agent, immediately (an exit is
@@ -770,34 +1030,42 @@ class AgentLaunchWatcher:
             try:
                 self.check()
             except Exception as error:  # keep the watcher alive across bad data
-                self.db._log({"at": utc_now(), "reason": "launch_watch_error",
-                              "error": str(error)})
+                self.db._log_watch({"at": utc_now(), "reason": "launch_watch_error",
+                                    "error": str(error)})
             if self.should_finish():
                 break
-        self._finished = True
         stopped_by_user = self._stop.is_set()
-        self.db.launch_watch = "stopped" if stopped_by_user else "stopped-no-agents"
+        # Flip the lifecycle state atomically so an HTTP re-arm can never
+        # interleave between "_finished = True" and the status update.
+        with self._lifecycle_lock:
+            self._finished = True
+            self.db.launch_watch = "stopped" if stopped_by_user else "stopped-no-agents"
         if not stopped_by_user:
-            self.db._log({"at": utc_now(), "reason": "launch_watch_stopped",
-                          "cause": "no-agent-processes"})
+            self.db._log_watch({"at": utc_now(), "reason": "launch_watch_stopped",
+                                "cause": "no-agent-processes"})
 
     def start(self) -> threading.Thread:
-        self._finished = False
-        self.db.launch_watch = "running"
-        self._thread = threading.Thread(target=self._loop, name="bridge-agent-launch",
-                                        daemon=True)
-        self._thread.start()
-        return self._thread
+        with self._lifecycle_lock:
+            self._finished = False
+            self.db.launch_watch = "running"
+            self._thread = threading.Thread(target=self._loop, name="bridge-agent-launch",
+                                            daemon=True)
+            self._thread.start()
+            return self._thread
 
     def ensure_running(self) -> bool:
         """Lazy re-arm after a natural stop (called on HTTP activity)."""
-        if not self._finished or self._stop.is_set():
-            return False
-        self.start()
-        self._rearmed_at = time.time()
-        self.db._log({"at": utc_now(), "reason": "launch_watch_rearmed",
-                      "cause": "http-activity"})
-        return True
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                return False
+            alive = self._thread is not None and self._thread.is_alive()
+            if alive and not self._finished:
+                return False
+            self._rearmed_at = time.time()
+            self.start()
+            self.db._log_watch({"at": utc_now(), "reason": "launch_watch_rearmed",
+                                "cause": "http-activity"})
+            return True
 
     def stop(self) -> None:
         self._stop.set()

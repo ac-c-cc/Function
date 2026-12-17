@@ -17,8 +17,10 @@
 E:/function/bridge/database/
   manifest.json              version / 分类计数 / 触发配置 / 上次入库统计 / tombstones
   ingest-log.jsonl           每次入库一行（append-only 审计）
+  watch-log.jsonl            watcher 生命周期事件（rearm / stopped / error）
   dsh/                       ← 每个 agent 一个目录（分类）
     meta.json                该 agent 的会话元数据清单
+    skips.json               跳过标记（指纹未变的不可缓存正文不再重扫）
     sessions/                正文缓存（DSH 按策略为空）
   workbuddy/  meta.json + sessions/<canonicalId>.json
   codebuddy/  meta.json + sessions/<canonicalId>.json
@@ -45,7 +47,7 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 
 - `update_on_access()` 写 `sessions/<id>.json`（`cachedBy=on-access`），并**只刷新该 agent 的 `meta.json`**，因此刚新建的会话在同一次访问里就能被 `/v2/sessions` 看到。
 - 响应新增 `databaseUpdated`；`ingest-log.jsonl` 追加 `reason=on-access`。
-- 绝不缓存不完整的正文：事件数超过 `cacheMaxEvents`、扫描触发 `scanCap`、或最后一行残缺时，不写缓存、标记 `pending`，等下一次批量入库重试。这样「库命中」永远不会伪装成完整答案（延续 P0 不静默降级的约束）。
+- 绝不缓存不完整的正文：事件数超过 `cacheMaxEvents`、扫描触发 `scanCap`、或最后一行残缺时，不写缓存、标记 `pending`，等下一次批量入库重试；重试仍失败时保持 `pending`，并在 `<agent>/skips.json` 记录该指纹，指纹未变时下次入库直接跳过、不再重扫源文件。这样「库命中」永远不会伪装成完整答案（延续 P0 不静默降级的约束）。
 - 命中时**不更新**——更新只发生在 miss。
 
 ### 3. 任意 agent 启动时批量更新（替代「空闲时段」）
@@ -76,7 +78,7 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 与「启动时更新」对称，`AgentLaunchWatcher` 现在自己管理生命周期（不需要 `--exit-with-agents`，bridge 服务本身不退出）：
 
 - **退出收尾**：某 agent 的 PID 集合由非空变空 → 立即对该 agent 做一次 `reason=agent-exit` 入库（不受启动防抖限制，退出是稀疏事件），把退出前的会话记录补齐；随后从 `_deferred` 丢弃该 agent 的更新活动，`_active` 移除它。
-- **线程自行结束**：当所有 agent 进程都不在、没有 deferred 信号、没有 pending 时，`should_finish()` 为真，watcher 线程跳出循环并结束，写一条 `launch_watch_stopped`。**不再有更新线程常驻**；`GET /v2/database/status` 的 `launchWatch` 显示 `stopped-no-agents`。
+- **线程自行结束**：当所有 agent 进程都不在、没有 deferred 信号时，`should_finish()` 为真（pending 的不可缓存正文不阻塞结束），watcher 线程跳出循环并结束，在 `watch-log.jsonl` 写一条 `launch_watch_stopped`。**不再有更新线程常驻**；`GET /v2/database/status` 的 `launchWatch` 显示 `stopped-no-agents`。
 - **懒唤醒 + 观察窗口**：停止后任意 HTTP 访问会经 `note_activity()` → `ensure_running()` 重新拉起 watcher（`launch_watch_rearmed`）。唤醒后保留 `rearm_grace`（默认 30 秒）观察窗口，窗口内即使无 agent 也不立即停止——否则「刚唤醒、agent 随后启动」会被漏掉。窗口内检测到 launch 即回到正常生命周期；窗口到期仍无 agent 则再次自行结束。
 - 停止/唤醒/收尾都在 `ingest-log.jsonl` 留痕：`launch_watch_stopped`、`launch_watch_rearmed`、`agent-exit`；`status()` 另给 `launchWatch` 与 `lastExitIngestAt`。
 
@@ -84,7 +86,7 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 
 | 入口 | 行为 |
 |---|---|
-| `GET /v2/database/status` | 库根、分类计数、缓存文件数、pending、上次入库时间、触发配置、`launchWatch`、`lastExitIngestAt`；只读 token 可访问 |
+| `GET /v2/database/status` | 库根、分类计数、缓存文件数、pending、`skipMarkers`、上次入库时间、触发配置、`launchWatch`、`lastExitIngestAt`；只读 token 可访问 |
 | `POST /v2/database/ingest` | 手动触发一次全量入库；**需 full token**，只读 token 返回 403 |
 | `--ingest-now` | 一次入库后退出；不启 HTTP 服务、不需要 token |
 | `--no-launch-watch` | 关掉启动监听，只留访问更新与手动入库 |
@@ -110,5 +112,5 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 - 连续两次 `read agent=trae` → `source=local-database`、`databaseHit=true`、`cachedAt` 不变（纯库命中）。
 - 删掉该缓存后读取 → `source=agent-ndjson`、`databaseUpdated=true`，缓存文件被重建且 events 一致；再读 → 重新库命中。
 - 只读 token 调 `/v2/database/ingest` → 403 `readonly_token`；v1 `/sessions` 仍返回 23 个 DSH 会话。
-- **启停闭环**（用 `FUNCTION_BRIDGE_AGENT_PROCESSES` 把一个短命进程映射成某个 agent 来模拟）：`agent-exit` 收尾入库 → `launch_watch_stopped` → HTTP 访问 `launch_watch_rearmed` → 新 PID 触发 `agent-launch` → 再次 `agent-exit` → `launch_watch_stopped`，全部在 `ingest-log.jsonl` 中按顺序留痕；`/v2/database/status` 的 `trigger.exitPolicy=final-ingest-then-stop`。验证后临时 bridge 已关闭，未设常驻。
+- **启停闭环**（用 `FUNCTION_BRIDGE_AGENT_PROCESSES` 把一个短命进程映射成某个 agent 来模拟）：`agent-exit` 收尾入库 → `launch_watch_stopped` → HTTP 访问 `launch_watch_rearmed` → 新 PID 触发 `agent-launch` → 再次 `agent-exit` → `launch_watch_stopped`；入库记录在 `ingest-log.jsonl`，watcher 生命周期记录在 `watch-log.jsonl`；`/v2/database/status` 的 `trigger.exitPolicy=final-ingest-then-stop`。验证后临时 bridge 已关闭，未设常驻。
 - 单测 91/91（v1 56 + session_index 13 + server 3 + local_db 19）。
