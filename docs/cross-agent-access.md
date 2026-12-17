@@ -24,9 +24,14 @@
 ```
 各 agent 事实源（只读，从不改写）
   -> adapter 层：声明式 NDJSON profile（WB/CB/TRAE）+ 定制 DSH adapter
-  -> SessionIndex：内存索引 + 原子 JSON 快照（非 SQLite，68 条 < 100KB）
-  -> Bridge：/v2/sessions、/resolve(agent)、/request(read, agent)
+  -> SessionIndex：内存索引；持久化改为 <bridge>/database/<agent>/meta.json
+  -> 本地数据库：按 agent 分类的文件夹 + 归一化正文缓存
+       · 访问优先走库，miss 时读源并立即回写（访问时可以更新）
+       · 批量新增只在「任意 agent 启动时」触发（替代空闲时段）
+  -> Bridge：/v2/sessions、/resolve(agent)、/request(read, agent)、/v2/database/*
 ```
+
+数据库细节见 [本地数据库](local-database.md)。原来单个 `session-index.json` 快照在首次入库时可无损迁移。
 
 关键契约：
 
@@ -36,6 +41,8 @@
 - **增量**：`(size, mtime_ns, ctime_ns, path)` 四元组 + `prefix_hash` 防 touch 不变；消失的会话留 tombstone；0 字节/无日志标 `unreadable`。
 - **索引只存元数据**：adapter 暴露 `enumerate()`，索引只消费/落盘/失效，不二次解析格式。
 - **扫描期禁止解压 DSH 日志**：标题走 projection（避免每次解压 8MB）。
+- **分类是目录级的**：`database/<agent>/` 一一对应 `agents[]` 与 `agent=` 参数。
+- **库命中是纯读**：不 stat/不读源文件；不完整正文绝不入缓存，避免静默降级。
 
 ## 端点（v1 零改动）
 
@@ -67,10 +74,12 @@
 - 只读 token 写操作 → 403；只读 token read → 成功。
 - v1 DSH read → `source=filesystem`、7103 事件、58 turns，形状不变。
 - 单测 72/72（v1 56 + session_index 13 + server 3）。
+- 后续本地数据库上线：68 条按 agent 分类落盘、21 个正文缓存；库命中 / 访问时回写 / 启动触发入库均实测通过；单测增至 88/88。
 
 ## 未做 / 下一步
 
 - **Orca adapter**（P2）：当前 `enumerate_dsh` 之外的 agent 中 Orca 为 0。参照 `ai-vault/session-search.sqlite` 的 `sessions.agent` + `files.byte_offset/prefix_hash/state/fail_count` 设计，但不直接读它。
 - **TRAE 正文**：本地只有逐日摘要，无逐条消息；`summary-only` 是能力上界，除非找到导出接口。
 - **声明式 profile 的更多 agent**：NDJSON + 字段映射的表已就位，加新 agent 优先加 profile 而非新模块。
-- **真实调用模式**：先观察两周谁在查、按什么查、查多深，再决定是否上持久增量索引（当前 68 条无需）。
+- **真实调用模式**：持久增量索引已按需求落地（分类文件夹数据库 + 访问优先 + agent 启动触发），继续观察谁在查、按什么查、查多深，以调整 `cacheMaxEvents` 与防抖间隔。
+- **DSH 正文缓存**：仍由 v1 `read_driver` 解压 zstd；若将来要让它也走库，需单独设计 zstd 解压结果的归一化缓存，不能复用 NDJSON 路径。

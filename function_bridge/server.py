@@ -32,11 +32,21 @@ try:  # package import (`python -m function_bridge.server`)
     from .session_index import (
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
     )
+    from .local_db import (
+        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_TICK,
+        AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
+        normalise_event,
+    )
 except ImportError:  # direct script execution (`python function_bridge/server.py`)
     from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
     from read_driver import ReadError, read_session_log
     from session_index import (
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
+    )
+    from local_db import (
+        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_TICK,
+        AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
+        normalise_event,
     )
 
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -174,7 +184,8 @@ class Bridge:
     def __init__(self, root: Path, dsh_home: Path, token: str, *,
                  session_index: SessionIndex | None = None,
                  allowed_agents: Iterable[str] | None = None,
-                 read_only_token: str | None = None) -> None:
+                 read_only_token: str | None = None,
+                 local_db: LocalDatabase | None = None) -> None:
         """v1 signature is unchanged: all new arguments are optional.
 
         ``session_index`` enables the cross-agent metadata layer; without it
@@ -182,6 +193,8 @@ class Bridge:
         per-agent allowlist (default: DSH only) so a single token can no longer
         read all five agent histories by default. ``read_only_token`` is a
         separate credential that grants read/query but never prompt/submit.
+        ``local_db`` is the classified folder database: reads prefer it and
+        may write back on a miss; bulk updates happen on agent launch.
         """
         self.root = root
         self.dsh_home = dsh_home
@@ -191,6 +204,7 @@ class Bridge:
         self.queue = root / "queue"
         self.audit = root / "audit.jsonl"
         self.index = session_index
+        self.db = local_db
         self.allowed_agents = frozenset(allowed_agents) if allowed_agents is not None else frozenset({"dsh"})
         self.read_only_token = read_only_token
         for directory in (self.inbox, self.outbox, self.queue):
@@ -595,43 +609,31 @@ class Bridge:
             offset = 0
         offset = max(0, min(offset, 10_000_000))
 
-        events: list[dict[str, Any]] = []
-        scanned = 0
-        partial_last_line = False
         warnings: list[str] = []
-        truncated_by: str | None = None
         order = str(action.get("order", "head")).lower()
         if order not in {"head", "tail"}:
             order = "head"
 
-        locations = [p.location for p in record.parts if p.role in {"primary", "snapshot"}]
-        if not locations:
-            locations = [record.primary_location] if record.primary_location else []
-        for location in locations:
-            path = Path(location)
-            if not path.is_file():
-                continue
-            try:
-                with path.open("r", encoding="utf-8", errors="replace") as handle:
-                    for line in handle:
-                        if scanned >= max_scan:
-                            truncated_by = "scanCap"
-                            break
-                        scanned += len(line.encode("utf-8", errors="replace"))
-                        if not line.strip():
-                            continue
-                        try:
-                            row = json.loads(line)
-                        except ValueError:
-                            partial_last_line = True
-                            continue
-                        if not isinstance(row, dict):
-                            continue
-                        events.append(self._normalise_agent_event(agent, row, record))
-            except OSError:
-                continue
-            if truncated_by:
-                break
+        # Database first. A hit is pure: no source stat, no source read, no
+        # write. A miss reads the source and immediately writes that session
+        # back into the database ("access may update").
+        cached = self.db.read_cached(agent, record.canonical_id) if self.db else None
+        database_updated = False
+        if cached is not None:
+            events = list(cached["events"])
+            scanned = int(cached.get("scannedBytes", 0) or 0)
+            partial_last_line = bool(cached.get("partialLastLine", False))
+            truncated_by = cached.get("truncatedBy")
+            source = "local-database"
+            cached_at = cached.get("cachedAt")
+        else:
+            events, scanned, partial_last_line, truncated_by = collect_events(record, max_scan)
+            source = "agent-ndjson"
+            cached_at = None
+            if self.db is not None:
+                database_updated = self.db.update_on_access(
+                    agent, record, events, scanned=scanned,
+                    partial=partial_last_line, truncated=truncated_by)
 
         if partial_last_line:
             warnings.append("partial_last_line_ignored")
@@ -654,7 +656,10 @@ class Bridge:
             "bodyAvailable": record.body_available,
             "readableFields": list(record.readable_fields),
             "supportedScopes": supported,
-            "source": "agent-ndjson",
+            "source": source,
+            "databaseHit": cached is not None,
+            "cachedAt": cached_at,
+            "databaseUpdated": database_updated,
             "location": record.primary_location,
             "parts": [p.location for p in record.parts],
             "scope": scope,
@@ -673,39 +678,15 @@ class Bridge:
             result["metadata"] = record.to_dict()
         self._audit("read", requestId=req["id"], sessionId=record.canonical_id,
                     agent=agent, scope=scope, returned=len(window),
-                    matchedEvents=len(events), fidelity=record.fidelity)
+                    matchedEvents=len(events), fidelity=record.fidelity,
+                    source=source, databaseHit=cached is not None)
         return "done", result
 
     @staticmethod
     def _normalise_agent_event(agent: str, row: dict[str, Any],
                                record: Any) -> dict[str, Any]:
-        """Map an agent-specific row to the common event shape.
-
-        DSH-specific vocabularies (``user/message``, ``scope=messages``,
-        ``includeTrash``) never leak upward; callers see ``role`` + ``text``.
-        """
-        event: dict[str, Any] = {
-            "agent": agent,
-            "id": row.get("id") or row.get("message_id"),
-            "role": row.get("role") or row.get("type"),
-            "at": row.get("timestamp") or row.get("message_summary_time"),
-        }
-        if agent == "trae" or record.fidelity == "turn-summary":
-            event["type"] = "summary"
-            event["intent"] = row.get("intent")
-            event["actions"] = row.get("actions") or []
-            event["outcome"] = row.get("outcome")
-            event["learnings"] = row.get("learned") or []
-            return event
-        content = row.get("content")
-        if isinstance(content, list):
-            texts = [part.get("text", "") for part in content
-                     if isinstance(part, dict) and part.get("type") == "text"
-                     and isinstance(part.get("text"), str)]
-            event["text"] = "\n".join(texts)
-        elif isinstance(row.get("text"), str):
-            event["text"] = row["text"]
-        return event
+        """Kept as a thin wrapper so existing callers/tests keep their shape."""
+        return normalise_event(agent, row, getattr(record, "fidelity", "full"))
 
     def process(self, req: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         action = req["action"]
@@ -907,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if self.bridge.db is not None:
+            self.bridge.db.note_activity()
         if parsed.path == "/health":
             self._send(200, {"ok": True, "service": "function-bridge", "at": utc_now(),
                              "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())}})
@@ -927,6 +910,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/sessions":
             self._send(200, {"sessions": self.bridge.sessions()})
+            return
+        if parsed.path == "/v2/database/status":
+            if self.bridge.db is None:
+                self._send(200, {"database": "disabled"})
+                return
+            self._send(200, self.bridge.db.status())
             return
         if parsed.path == "/v2/sessions":
             bridge = self.bridge
@@ -963,8 +952,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if self.bridge.db is not None:
+            self.bridge.db.note_activity()
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
+            return
+        if parsed.path == "/v2/database/ingest":
+            if self.bridge.db is None:
+                self._send(400, {"error": "database_disabled"})
+                return
+            if self._auth_level() != "full":
+                self._send(403, {"error": "readonly_token",
+                                 "message": "manual ingest requires the full token"})
+                return
+            self._send(200, self.bridge.db.ingest(reason="manual"))
             return
         if parsed.path == "/resolve":
             body = self._json_body() or {}
@@ -1031,38 +1032,75 @@ def main() -> int:
     parser.add_argument("--dsh-home", type=Path, default=Path(os.environ.get("DSH_HOME", Path.home() / ".dsh")))
     parser.add_argument("--allow-agents", nargs="*", default=None, metavar="AGENT",
                         help="enable cross-agent index for these agents (default: DSH only)")
+    parser.add_argument("--database", type=Path,
+                        default=Path(os.environ.get("FUNCTION_BRIDGE_DATABASE",
+                                                    default_database_root())),
+                        help="folder database root (default: <bridge>/database)")
+    parser.add_argument("--ingest-min-interval", type=float, default=DEFAULT_MIN_INTERVAL,
+                        help="debounce seconds between launch-triggered ingests")
+    parser.add_argument("--ingest-tick", type=float, default=DEFAULT_TICK,
+                        help="agent-launch watcher poll interval")
+    parser.add_argument("--cache-max-events", type=int, default=DEFAULT_CACHE_MAX_EVENTS,
+                        help="never cache a body with more events than this")
+    parser.add_argument("--no-launch-watch", action="store_true",
+                        help="disable the agent-launch watcher (manual ingest only)")
+    parser.add_argument("--ingest-now", action="store_true",
+                        help="run one bulk ingest and exit (no HTTP server, no token needed)")
     args = parser.parse_args()
 
     token = os.environ.get("FUNCTION_BRIDGE_TOKEN")
-    if not token:
+    if not args.ingest_now and not token:
         print("FUNCTION_BRIDGE_TOKEN is required", file=os.sys.stderr)
         return 2
 
     # Cross-agent layer is opt-in via --allow-agents (default: DSH only, no
     # index). This keeps every v1 behaviour byte-for-byte identical unless the
     # operator explicitly enables more agents.
-    enable_index = bool(args.allow_agents)
+    enable_index = bool(args.allow_agents) or args.ingest_now
     session_index = SessionIndex(args.root, args.dsh_home) if enable_index else None
+    db: LocalDatabase | None = None
+    watcher: AgentLaunchWatcher | None = None
     if session_index is not None:
-        session_index.load()
-        stats = session_index.refresh()
-        session_index.save()
-        print(f"session index: {stats} -> {len(session_index.records)} records")
+        db = LocalDatabase(args.database, session_index,
+                           cache_max_events=args.cache_max_events)
+        db.ensure_layout()
+        if not db.load_into_index() and session_index.path.is_file():
+            # Lossless migration from the old single-file snapshot.
+            session_index.load()
+            db.request_ingest()
+        if args.ingest_now:
+            stats = db.ingest(reason="manual")
+            print(f"database: {db.root}")
+            print(f"ingest: {json.dumps(stats, ensure_ascii=False)}")
+            return 0
+        user_home = (args.dsh_home.parent if args.dsh_home.name == ".dsh"
+                     else args.dsh_home)
+        if not args.no_launch_watch:
+            watcher = AgentLaunchWatcher(
+                db, user_home, min_interval=args.ingest_min_interval,
+                tick=args.ingest_tick)
+        print(f"local database: {db.root} (trigger: on-agent-launch, "
+              f"access may update)")
 
     bridge = Bridge(
         args.root, args.dsh_home, token,
         session_index=session_index,
         allowed_agents=args.allow_agents,
         read_only_token=os.environ.get("FUNCTION_BRIDGE_READONLY_TOKEN"),
+        local_db=db,
     )
     Handler.bridge = bridge
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    if watcher is not None:
+        watcher.start()
     print(f"function-bridge listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if watcher is not None:
+            watcher.stop()
         server.server_close()
     return 0
 

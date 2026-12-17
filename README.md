@@ -57,12 +57,23 @@ python -m function_bridge.server --port 8765
 可选参数：
 
 ```text
---root     bridge 数据目录，默认 ~/.function-bridge
---dsh-home DSH 主目录，默认 ~/.dsh
---host     默认 127.0.0.1
---port     默认 8765
-DSH_TUI_INJECT_DIR  覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
+--root                  bridge 数据目录，默认 ~/.function-bridge
+--dsh-home              DSH 主目录，默认 ~/.dsh
+--host                  默认 127.0.0.1
+--port                  默认 8765
+--allow-agents          启用跨 agent 索引与本地数据库（缺省仅 DSH，v1 行为不变）
+--database              文件夹数据库根目录，默认 <bridge>/database
+--ingest-min-interval   agent 启动触发入库的防抖秒数，默认 60
+--ingest-tick           启动信号轮询间隔，默认 5
+--cache-max-events      超过该事件数则不缓存正文，默认 2000
+--no-launch-watch       关闭 agent 启动监听
+--ingest-now            只跑一次入库后退出（不启服务、不需 token）
+DSH_TUI_INJECT_DIR      覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
+FUNCTION_BRIDGE_DATABASE        同 --database
+FUNCTION_BRIDGE_AGENT_PROCESSES 覆盖 agent 进程名提示，格式 "agent=name,name;..."
 ```
+
+本地数据库按 agent 分类建文件夹，访问时优先读库、miss 时回写，批量更新在任何 agent 启动时触发。详见[本地数据库](docs/local-database.md)。
 
 ## 客户端示例
 
@@ -103,8 +114,11 @@ python -m function_bridge.client read <session-id> --include-trash --limit 20 --
 GET  /health
 GET  /sessions
 GET  /ack?id=<request-id>
+GET  /v2/sessions?agent=&workspace=&query=&limit=
+GET  /v2/database/status
 POST /resolve
 POST /request
+POST /v2/database/ingest
 ```
 
 `/resolve` 请求体：
@@ -264,7 +278,7 @@ endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
 
 ## 数据目录
 
-默认：
+bridge 运行数据，默认：
 
 ```text
 ~/.function-bridge/
@@ -272,6 +286,16 @@ endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
   outbox/<request-id>.json
   queue/<session-id>.jsonl
   audit.jsonl
+```
+
+本地数据库（bridge 容器下，不进 git），默认 `E:/function/bridge/database`：
+
+```text
+database/
+  manifest.json
+  ingest-log.jsonl
+  <agent>/meta.json
+  <agent>/sessions/<canonicalId>.json
 ```
 
 ## 文档
@@ -282,3 +306,4 @@ endpoint 看 `GET /health` 的 `submitDriver.endpoints`。
 - [submit driver：把 prompt 送进 dsh-tui](docs/submit-driver.md)
 - [read action 的设计取舍](docs/read-action.md)
 - [跨 Agent 会话记录统一访问（P0）](docs/cross-agent-access.md)
+- [本地数据库：分类文件夹与启动触发入库](docs/local-database.md)

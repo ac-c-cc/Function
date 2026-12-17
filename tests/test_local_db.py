@@ -1,0 +1,303 @@
+"""Tests for the classified folder database and launch-triggered ingest."""
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from function_bridge import local_db  # noqa: E402
+from function_bridge.local_db import (  # noqa: E402
+    AgentLaunchWatcher, LocalDatabase, collect_events, normalise_event,
+)
+from function_bridge.server import Bridge  # noqa: E402
+from function_bridge.session_index import AGENT_IDS, SessionIndex  # noqa: E402
+
+UUID = "11111111-1111-1111-1111-111111111111"
+
+
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.dbroot = self.home / "database"
+        self.index = SessionIndex(self.home / "bridge", self.home)
+        self.db = LocalDatabase(self.dbroot, self.index)
+        self.db.ensure_layout()
+        self._seed(UUID, "第一条")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _seed(self, sid, text="hi"):
+        path = self.home / f".workbuddy/projects/proj/{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps({
+            "type": "message", "sessionId": sid, "cwd": "E:\\p",
+            "timestamp": 1700000000000 + i, "role": "user",
+            "content": [{"type": "text", "text": f"{text}-{i}"}],
+        }, ensure_ascii=False) for i in range(3)) + "\n", encoding="utf-8")
+        return path
+
+    # ---- layout / classification ------------------------------------------
+
+    def test_layout_is_one_directory_per_agent(self):
+        for agent in AGENT_IDS:
+            self.assertTrue((self.dbroot / agent / "sessions").is_dir(), agent)
+        status = self.db.status()
+        self.assertEqual(status["classification"], "by-agent-directory")
+        self.assertEqual(set(status["agents"]), set(AGENT_IDS))
+
+    def test_ingest_writes_classified_meta_and_manifest(self):
+        stats = self.db.ingest(reason="manual")
+        self.assertEqual(stats["added"], 1)
+        self.assertEqual(stats["bodyCached"], 1)
+        doc = json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["agent"], "workbuddy")
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["records"][0]["canonicalSessionId"], UUID)
+        # Other agents keep their own (empty) meta.json -- classification holds.
+        self.assertEqual(json.loads((self.dbroot / "dsh" / "meta.json").read_text(
+            encoding="utf-8"))["count"], 0)
+        manifest = json.loads((self.dbroot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["agents"]["workbuddy"], 1)
+        self.assertEqual(manifest["totalRecords"], 1)
+        self.assertEqual(manifest["bodyCachePolicy"], "ndjson-agents-only")
+        self.assertEqual(len((self.dbroot / "ingest-log.jsonl").read_text(
+            encoding="utf-8").strip().splitlines()), 1)
+
+    def test_load_into_index_restores_records_and_fingerprints(self):
+        self.db.ingest(reason="manual")
+        fresh = SessionIndex(self.home / "bridge2", self.home)
+        fresh_db = LocalDatabase(self.dbroot, fresh)
+        self.assertTrue(fresh_db.load_into_index())
+        self.assertEqual(len(fresh.records), 1)
+        stats = fresh.refresh(agents=["workbuddy"])
+        self.assertEqual(stats["unchanged"], 1)  # fingerprints restored
+
+    # ---- access prefers the database ---------------------------------------
+
+    def test_cached_hit_is_pure_and_stale_source_does_not_change_it(self):
+        self.db.ingest(reason="manual")
+        cached = self.db.read_cached("workbuddy", UUID)
+        self.assertIsNotNone(cached)
+        self.assertEqual(len(cached["events"]), 3)
+        # Mutating the source must NOT change the cached answer (no source stat).
+        self._seed(UUID, "被改写")
+        again = self.db.read_cached("workbuddy", UUID)
+        self.assertEqual(again["events"][0]["text"], "第一条-0")
+
+    def test_update_on_access_writes_cache_and_agent_meta(self):
+        self.db.ingest(reason="manual")
+        self.db.session_path("workbuddy", UUID).unlink()
+        self.assertIsNone(self.db.read_cached("workbuddy", UUID))
+        rec = self.index.get("workbuddy", UUID)
+        events, scanned, partial, truncated = collect_events(rec)
+        self.assertTrue(self.db.update_on_access("workbuddy", rec, events,
+                                                 scanned=scanned, partial=partial,
+                                                 truncated=truncated))
+        doc = self.db.read_cached("workbuddy", UUID)
+        self.assertEqual(doc["cachedBy"], "on-access")
+        self.assertEqual(len(doc["events"]), 3)
+        self.assertEqual(json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(
+            encoding="utf-8"))["count"], 1)
+        self.assertEqual(self.db.pending_count(), 0)
+        self.assertIn("on-access", (self.dbroot / "ingest-log.jsonl").read_text(
+            encoding="utf-8"))
+
+    def test_update_on_access_discovers_new_session_immediately(self):
+        self.db.ingest(reason="manual")
+        new_id = "22222222-2222-2222-2222-222222222222"
+        self._seed(new_id, "新会话")
+        rec = self.index.get("workbuddy", UUID)
+        events, scanned, partial, truncated = collect_events(rec)
+        self.db.update_on_access("workbuddy", rec, events, scanned=scanned,
+                                 partial=partial, truncated=truncated)
+        doc = json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(
+            encoding="utf-8"))
+        self.assertIn(new_id, [r["canonicalSessionId"] for r in doc["records"]])
+
+    def test_partial_or_oversized_body_is_not_cached(self):
+        rec = self.index.get("workbuddy", UUID)
+        self.assertIsNone(rec)  # index not yet refreshed
+        self.index.refresh(agents=["workbuddy"])
+        rec = self.index.get("workbuddy", UUID)
+        ok = self.db.update_on_access("workbuddy", rec, [], partial=True)
+        self.assertFalse(ok)
+        self.assertEqual(self.db.pending_count(), 1)
+        self.assertIsNone(self.db.read_cached("workbuddy", UUID))
+        small = LocalDatabase(self.dbroot, self.index, cache_max_events=1)
+        self.assertFalse(small.update_on_access("workbuddy", rec, [{}, {}]))
+        self.assertIsNone(small.read_cached("workbuddy", UUID))
+
+    def test_prune_removes_cache_of_deleted_session(self):
+        self.db.ingest(reason="manual")
+        self.assertTrue(self.db.session_path("workbuddy", UUID).is_file())
+        (self.home / f".workbuddy/projects/proj/{UUID}.jsonl").unlink()
+        self.db.ingest(reason="manual")
+        self.assertFalse(self.db.session_path("workbuddy", UUID).exists())
+        self.assertEqual(json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(
+            encoding="utf-8"))["count"], 0)
+
+    # ---- launch trigger ----------------------------------------------------
+
+    def test_launch_watcher_triggers_on_new_agent_pid(self):
+        self.db.ingest(reason="manual")
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {"workbuddy-app": {101}}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60, tick=5)
+            self.assertEqual(watcher.check(), None)  # no new pid
+            local_db.process_snapshot = lambda: {"workbuddy-app": {101, 202}}
+            self.assertEqual(watcher.check(), None)  # debounced, deferred
+            self.assertIn("workbuddy", watcher._deferred)
+            self.db.last_ingest_at = time.time() - 120
+            stats = watcher.check()
+            self.assertEqual(stats["reason"], "agent-launch")
+            self.assertEqual(stats["detected"], ["workbuddy"])
+            self.assertEqual(watcher._deferred, set())
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
+
+    def test_launch_watcher_bootstraps_empty_database(self):
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60, tick=5)
+            stats = watcher.check()
+            self.assertEqual(stats["reason"], "bootstrap")
+            self.assertEqual(self.db.status()["totalRecords"], 1)
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
+
+    def test_process_signal_helpers(self):
+        snap = {"workbuddy-app": {1, 2}, "trae cn": {3}, "unrelated": {4}}
+        pids = local_db.agent_pids(snap)
+        self.assertEqual(pids["workbuddy"], {1, 2})
+        self.assertEqual(pids["trae"], {3})
+        self.assertEqual(pids["codebuddy"], set())
+
+    def test_normalise_event_matches_server_wrapper(self):
+        row = {"role": "user", "timestamp": 1,
+               "content": [{"type": "text", "text": "hi"}]}
+        self.assertEqual(Bridge._normalise_agent_event("workbuddy", row, None),
+                         normalise_event("workbuddy", row, "full"))
+
+    # ---- Bridge wiring -----------------------------------------------------
+
+    def _bridge_request(self, bridge, sid=UUID):
+        return {
+            "version": 1, "id": "req-db", "ts": "now",
+            "from": {"agent": "workbuddy"}, "auth": {"token": "token"},
+            "agent": "workbuddy",
+            "target": {"kind": "session", "sessionId": sid},
+            "action": {"type": "read", "scope": "messages"},
+            "policy": {"idempotencyKey": "req-db"},
+        }
+
+    def test_bridge_read_database_hit_then_access_update(self):
+        self.db.ingest(reason="manual")
+        bridge = Bridge(self.home / "bridge", self.home / ".dsh", "token",
+                        session_index=self.index, allowed_agents=["workbuddy"],
+                        local_db=self.db)
+        status, result = bridge.process(self._bridge_request(bridge))
+        self.assertEqual(status, "done")
+        self.assertEqual(result["source"], "local-database")
+        self.assertTrue(result["databaseHit"])
+        self.assertFalse(result["databaseUpdated"])
+        self.assertEqual(result["events"][0]["text"], "第一条-0")
+
+        self.db.session_path("workbuddy", UUID).unlink()
+        status, result = bridge.process(self._bridge_request(bridge))
+        self.assertEqual(status, "done")
+        self.assertEqual(result["source"], "agent-ndjson")
+        self.assertFalse(result["databaseHit"])
+        self.assertTrue(result["databaseUpdated"])
+        self.assertIsNotNone(self.db.read_cached("workbuddy", UUID))
+        status, result = bridge.process(self._bridge_request(bridge))
+        self.assertTrue(result["databaseHit"])
+
+
+class DatabaseEndpointTests(unittest.TestCase):
+    def setUp(self):
+        from function_bridge.server import Handler
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.dbroot = self.home / "database"
+        (self.home / ".workbuddy/projects/proj").mkdir(parents=True)
+        (self.home / f".workbuddy/projects/proj/{UUID}.jsonl").write_text(
+            json.dumps({"type": "message", "sessionId": UUID, "cwd": "E:\\p",
+                        "timestamp": 1, "content": [{"type": "text", "text": "hi"}]}) + "\n",
+            encoding="utf-8")
+        self.index = SessionIndex(self.home / "bridge", self.home)
+        self.db = LocalDatabase(self.dbroot, self.index)
+        self.db.ensure_layout()
+        self.db.ingest(reason="manual")
+        self.bridge = Bridge(self.home / "bridge", self.home / ".dsh", "token",
+                             session_index=self.index, allowed_agents=["workbuddy"],
+                             read_only_token="readonly", local_db=self.db)
+        self.previous_bridge = getattr(Handler, "bridge", None)
+        Handler.bridge = self.bridge
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        from function_bridge.server import Handler
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        Handler.bridge = self.previous_bridge
+        self.tmp.cleanup()
+
+    def _call(self, path, method="GET", body=None, token="token"):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
+                                     data=data, method=method)
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read().decode("utf-8"))
+
+    def test_status_endpoint_shows_classification(self):
+        code, payload = self._call("/v2/database/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["agents"]["workbuddy"], 1)
+        self.assertEqual(payload["totalRecords"], 1)
+        self.assertEqual(payload["trigger"]["mode"], "on-agent-launch")
+
+    def test_manual_ingest_requires_full_token(self):
+        code, payload = self._call("/v2/database/ingest", "POST", {}, token="readonly")
+        self.assertEqual(code, 403)
+        self.assertEqual(payload["error"], "readonly_token")
+        code, payload = self._call("/v2/database/ingest", "POST", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["reason"], "manual")
+
+    def test_health_still_needs_no_token(self):
+        code, payload = self._call("/health", token=None)
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
