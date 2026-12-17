@@ -33,7 +33,8 @@ try:  # package import (`python -m function_bridge.server`)
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
     )
     from .local_db import (
-        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_TICK,
+        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_REARM_GRACE,
+        DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event,
     )
@@ -44,7 +45,8 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
     )
     from local_db import (
-        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_TICK,
+        DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_REARM_GRACE,
+        DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event,
     )
@@ -1040,6 +1042,8 @@ def main() -> int:
                         help="debounce seconds between launch-triggered ingests")
     parser.add_argument("--ingest-tick", type=float, default=DEFAULT_TICK,
                         help="agent-launch watcher poll interval")
+    parser.add_argument("--launch-rearm-grace", type=float, default=DEFAULT_REARM_GRACE,
+                        help="seconds to keep watching after a lazy re-arm (default 30)")
     parser.add_argument("--cache-max-events", type=int, default=DEFAULT_CACHE_MAX_EVENTS,
                         help="never cache a body with more events than this")
     parser.add_argument("--no-launch-watch", action="store_true",
@@ -1078,7 +1082,7 @@ def main() -> int:
         if not args.no_launch_watch:
             watcher = AgentLaunchWatcher(
                 db, user_home, min_interval=args.ingest_min_interval,
-                tick=args.ingest_tick)
+                tick=args.ingest_tick, rearm_grace=args.launch_rearm_grace)
         print(f"local database: {db.root} (trigger: on-agent-launch, "
               f"access may update)")
 
@@ -1093,6 +1097,9 @@ def main() -> int:
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     if watcher is not None:
         watcher.start()
+        # The watcher stops itself when every agent has exited; any subsequent
+        # HTTP activity re-arms it so a later agent launch is still detected.
+        db._on_activity = watcher.ensure_running
     print(f"function-bridge listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()

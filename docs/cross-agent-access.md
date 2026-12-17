@@ -28,6 +28,7 @@
   -> 本地数据库：按 agent 分类的文件夹 + 归一化正文缓存
        · 访问优先走库，miss 时读源并立即回写（访问时可以更新）
        · 批量新增只在「任意 agent 启动时」触发（替代空闲时段）
+       · agent 退出时最后一次收尾入库并结束更新线程，访问可唤醒
   -> Bridge：/v2/sessions、/resolve(agent)、/request(read, agent)、/v2/database/*
 ```
 
@@ -74,7 +75,7 @@
 - 只读 token 写操作 → 403；只读 token read → 成功。
 - v1 DSH read → `source=filesystem`、7103 事件、58 turns，形状不变。
 - 单测 72/72（v1 56 + session_index 13 + server 3）。
-- 后续本地数据库上线：68 条按 agent 分类落盘、21 个正文缓存；库命中 / 访问时回写 / 启动触发入库均实测通过；单测增至 88/88。
+- 后续本地数据库上线：68 条按 agent 分类落盘、21 个正文缓存；库命中 / 访问时回写 / 启动触发入库 / 退出收尾并停 watcher 均实测通过；单测增至 91/91。
 
 ## 未做 / 下一步
 

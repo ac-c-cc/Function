@@ -45,7 +45,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .session_index import AGENT_IDS, SessionIndex, SessionPart, SessionRecord, _fingerprint
 
@@ -58,6 +58,7 @@ except ImportError:  # pragma: no cover
 VERSION = 2
 DEFAULT_MIN_INTERVAL = 60.0       # debounce: at most one launch ingest per minute
 DEFAULT_TICK = 5.0                # launch watcher poll interval
+DEFAULT_REARM_GRACE = 30.0        # keep watching this long after a lazy re-arm
 DEFAULT_CACHE_MAX_EVENTS = 2000   # beyond this, do not cache the body at all
 DEFAULT_CACHE_SCAN_CAP = 8 * 1024 * 1024
 
@@ -279,6 +280,9 @@ class LocalDatabase:
         self.last_ingest_at = 0.0
         self.ingest_count = 0
         self.trigger_config: dict[str, Any] = {"mode": "on-agent-launch"}
+        self.launch_watch = "disabled"      # disabled | running | stopped-no-agents
+        self.last_exit_ingest_at: str | None = None
+        self._on_activity: Callable[[], None] | None = None
 
     # ---- layout -------------------------------------------------------------
 
@@ -383,6 +387,14 @@ class LocalDatabase:
 
     def note_activity(self) -> None:
         self.last_activity = time.time()
+        # Any HTTP activity can lazily re-arm the launch watcher after it
+        # stopped because every agent had exited.
+        callback = self._on_activity
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
     def mark_pending(self, agent: str, session_id: str) -> None:
         """A read could not be cached; retry at the next launch-triggered ingest."""
@@ -640,71 +652,118 @@ class LocalDatabase:
                            if self.last_ingest_at else None,
             "ingestCount": self.ingest_count,
             "trigger": dict(self.trigger_config),
+            "launchWatch": self.launch_watch,
+            "lastExitIngestAt": self.last_exit_ingest_at,
         }
 
 
 class AgentLaunchWatcher:
-    """Triggers a bulk ingest when ANY agent launches (not on an idle timer).
+    """Triggers ingest on agent launch and tears itself down on agent exit.
 
     Signals compared each tick:
       1. **process**: new PIDs for an agent's process-name hints vs the last
-         snapshot -- the direct evidence of a launch;
+         snapshot -- direct evidence of a launch;
       2. **storage root**: mtime of the agent's known roots changing -- a weak
          signal that only marks work pending, never triggers an ingest alone.
 
-    A launch triggers ``ingest(agents=detected)`` with a ``min_interval``
-    debounce; signals seen during the debounce window are deferred, not lost.
+    Lifecycle (no ``--exit-with-agents`` flag needed):
+      - agent exit -> one final ``reason=agent-exit`` ingest for that agent,
+        then its update activity is dropped from the deferred set;
+      - when NO agent process remains and nothing is pending, the watcher
+        thread ends itself, so no update thread stays resident;
+      - any later HTTP activity re-arms it (``note_activity`` ->
+        ``ensure_running``), so an agent restarting is still seen as a launch.
     """
 
     def __init__(self, db: LocalDatabase, home: Path, *,
                  min_interval: float = DEFAULT_MIN_INTERVAL,
-                 tick: float = DEFAULT_TICK) -> None:
+                 tick: float = DEFAULT_TICK,
+                 rearm_grace: float = DEFAULT_REARM_GRACE) -> None:
         self.db = db
         self.home = Path(home)
         self.min_interval = float(min_interval)
-        self.tick = max(1.0, float(tick))
+        self.tick = max(0.05, float(tick))
+        self.rearm_grace = max(0.0, float(rearm_grace))
         self.db.trigger_config = {
             "mode": "on-agent-launch",
+            "exitPolicy": "final-ingest-then-stop",
             "minIntervalSec": self.min_interval,
             "tickSec": self.tick,
+            "rearmGraceSec": self.rearm_grace,
         }
         self._pids = agent_pids(process_snapshot())
         self._stamps = agent_root_stamps(self.home)
+        self._active = {a for a, pids in self._pids.items() if pids}
         self._deferred: set[str] = set()
+        self._rearmed_at = 0.0
         self._stop = threading.Event()
+        self._finished = False
         self._thread: threading.Thread | None = None
 
-    def detect(self) -> list[str]:
+    def detect(self) -> tuple[list[str], list[str]]:
+        """Return (launched, exited) agents since the previous snapshot."""
         pids = agent_pids(process_snapshot())
         stamps = agent_root_stamps(self.home)
         launched: list[str] = []
+        exited: list[str] = []
         for agent in AGENT_IDS:
-            new_pids = pids.get(agent, set()) - self._pids.get(agent, set())
-            if new_pids:
+            old, new = self._pids.get(agent, set()), pids.get(agent, set())
+            if new - old:
                 launched.append(agent)
+                self._active.add(agent)
+            elif old and not new:
+                exited.append(agent)
+                self._active.discard(agent)
             elif (stamps.get(agent, 0) != self._stamps.get(agent, 0)
-                  and pids.get(agent)):
+                  and new):
                 self.db.request_ingest()  # weak signal: pending work only
         self._pids, self._stamps = pids, stamps
-        return launched
+        return launched, exited
+
+    def should_finish(self, now: float | None = None) -> bool:
+        """All agents gone and no deferred work -> stop the update thread.
+
+        After a lazy re-arm we keep watching for ``rearm_grace`` seconds even
+        with no agent alive: an agent that starts right after the HTTP request
+        must still be seen as a launch.
+        """
+        now = time.time() if now is None else now
+        if self._rearmed_at and now - self._rearmed_at < self.rearm_grace:
+            return False
+        return (not self._active and not self._deferred
+                and not any(self._pids.values()) and self.db.pending_count() == 0)
 
     def check(self, now: float | None = None) -> dict[str, Any] | None:
-        """One watcher tick; returns ingest stats or None when nothing to do."""
+        """One watcher tick; returns the last ingest stats or None."""
         now = time.time() if now is None else now
-        detected = self.detect()
-        # First ever population of the database (no prior ingest at all).
+        launched, exited = self.detect()
+        if launched:
+            self._rearmed_at = 0.0  # normal lifecycle resumed
+        result: dict[str, Any] | None = None
+
+        # 1. Exit: one final ingest for that agent, immediately (an exit is
+        #    sparse and must not be swallowed by the launch debounce).
+        if exited:
+            self._deferred.difference_update(exited)
+            result = self.db.ingest(reason="agent-exit", agents=exited,
+                                    detected=exited)
+            self.db.last_exit_ingest_at = utc_now()
+
+        # 2. First ever population of the database (no prior ingest at all).
         if self.db.last_ingest_at == 0 and self.db.needs_ingest():
             self._deferred.clear()
-            return self.db.ingest(reason="bootstrap", detected=detected)
-        self._deferred.update(detected)
-        if not self._deferred:
-            return None
-        if now - self.db.last_ingest_at < self.min_interval:
-            return None
-        signals = sorted(self._deferred)
-        self._deferred.clear()
-        return self.db.ingest(reason="agent-launch", detected=signals,
-                              agents=signals)
+            result = self.db.ingest(reason="bootstrap", detected=launched)
+
+        # 3. Launch: debounced, deferred signals are never lost.
+        self._deferred.update(launched)
+        if self._deferred and now - self.db.last_ingest_at >= self.min_interval:
+            signals = sorted(self._deferred)
+            self._deferred.clear()
+            result = self.db.ingest(reason="agent-launch", detected=signals,
+                                    agents=signals)
+        if result is not None and exited:
+            result["exited"] = exited
+        return result
 
     def _loop(self) -> None:
         while not self._stop.wait(self.tick):
@@ -713,12 +772,32 @@ class AgentLaunchWatcher:
             except Exception as error:  # keep the watcher alive across bad data
                 self.db._log({"at": utc_now(), "reason": "launch_watch_error",
                               "error": str(error)})
+            if self.should_finish():
+                break
+        self._finished = True
+        stopped_by_user = self._stop.is_set()
+        self.db.launch_watch = "stopped" if stopped_by_user else "stopped-no-agents"
+        if not stopped_by_user:
+            self.db._log({"at": utc_now(), "reason": "launch_watch_stopped",
+                          "cause": "no-agent-processes"})
 
     def start(self) -> threading.Thread:
+        self._finished = False
+        self.db.launch_watch = "running"
         self._thread = threading.Thread(target=self._loop, name="bridge-agent-launch",
                                         daemon=True)
         self._thread.start()
         return self._thread
+
+    def ensure_running(self) -> bool:
+        """Lazy re-arm after a natural stop (called on HTTP activity)."""
+        if not self._finished or self._stop.is_set():
+            return False
+        self.start()
+        self._rearmed_at = time.time()
+        self.db._log({"at": utc_now(), "reason": "launch_watch_rearmed",
+                      "cause": "http-activity"})
+        return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -735,5 +814,6 @@ __all__ = [
     "LocalDatabase", "AgentLaunchWatcher", "normalise_event", "collect_events",
     "agent_pids", "agent_root_stamps", "process_snapshot",
     "default_database_root", "AGENT_PROCESS_HINTS", "AGENT_ROOT_HINTS",
-    "DEFAULT_MIN_INTERVAL", "DEFAULT_TICK", "DEFAULT_CACHE_MAX_EVENTS",
+    "DEFAULT_MIN_INTERVAL", "DEFAULT_TICK", "DEFAULT_REARM_GRACE",
+    "DEFAULT_CACHE_MAX_EVENTS",
 ]

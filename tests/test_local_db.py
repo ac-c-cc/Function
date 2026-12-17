@@ -183,6 +183,77 @@ class DatabaseTests(unittest.TestCase):
             local_db.process_snapshot = original_snapshot
             local_db.agent_root_stamps = original_stamps
 
+    def test_agent_exit_does_final_ingest_and_drops_deferred(self):
+        self.db.ingest(reason="manual")
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {"workbuddy-app": {101}}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60, tick=5)
+            watcher._deferred.add("workbuddy")
+            self.assertFalse(watcher.should_finish())
+            local_db.process_snapshot = lambda: {}
+            stats = watcher.check()
+            self.assertEqual(stats["reason"], "agent-exit")
+            self.assertEqual(stats["exited"], ["workbuddy"])
+            self.assertNotIn("workbuddy", watcher._deferred)
+            self.assertIsNotNone(self.db.last_exit_ingest_at)
+            self.assertIn("agent-exit", (self.dbroot / "ingest-log.jsonl").read_text(
+                encoding="utf-8"))
+            self.assertTrue(watcher.should_finish())
+            self.assertEqual(self.db.status()["launchWatch"], "disabled")
+            self.assertIsNotNone(self.db.status()["lastExitIngestAt"])
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
+
+    def test_watcher_thread_stops_when_all_agents_exit_and_rearms(self):
+        self.db.ingest(reason="manual")
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {"workbuddy-app": {101}}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60, tick=0.05)
+            thread = watcher.start()
+            local_db.process_snapshot = lambda: {}
+            deadline = time.time() + 4
+            while thread.is_alive() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(watcher._finished)
+            self.assertEqual(self.db.launch_watch, "stopped-no-agents")
+            self.db._on_activity = watcher.ensure_running
+            self.db.note_activity()  # any HTTP activity re-arms the watcher
+            self.assertEqual(self.db.launch_watch, "running")
+            self.assertFalse(watcher.ensure_running())  # already running
+            watcher.stop()
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
+
+    def test_rearm_grace_keeps_watching_for_a_late_launch(self):
+        self.db.ingest(reason="manual")
+        original_snapshot = local_db.process_snapshot
+        original_stamps = local_db.agent_root_stamps
+        try:
+            local_db.process_snapshot = lambda: {}
+            local_db.agent_root_stamps = lambda home: {a: 0 for a in AGENT_IDS}
+            watcher = AgentLaunchWatcher(self.db, self.home, min_interval=60,
+                                         tick=5, rearm_grace=2.0)
+            watcher._finished = True  # emulate a natural "no agents" stop
+            self.assertTrue(watcher.ensure_running())
+            self.assertGreater(watcher._rearmed_at, 0)
+            self.assertFalse(watcher.should_finish())       # inside grace
+            self.assertTrue(watcher.should_finish(now=time.time() + 3))
+            self.assertFalse(watcher.ensure_running())      # already running
+            self.assertEqual(self.db.launch_watch, "running")
+            watcher.stop()
+        finally:
+            local_db.process_snapshot = original_snapshot
+            local_db.agent_root_stamps = original_stamps
+
     def test_process_signal_helpers(self):
         snap = {"workbuddy-app": {1, 2}, "trae cn": {3}, "unrelated": {4}}
         pids = local_db.agent_pids(snap)

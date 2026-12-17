@@ -71,16 +71,25 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 
 批量入库 `ingest()` 仍是**唯一的全量写者**：`SessionIndex.refresh()` 增量重枚举 → 写各 agent `meta.json` → 对新增/指纹变化的会话重缓存正文 → 删除消失会话的缓存 → 更新 `manifest.json` → 追加 `ingest-log.jsonl`。`partsFingerprint`（size/mtime/ctime/path）用于判断缓存是否过期。
 
+### 4. 随 agent 退出结束更新会话记录进程
+
+与「启动时更新」对称，`AgentLaunchWatcher` 现在自己管理生命周期（不需要 `--exit-with-agents`，bridge 服务本身不退出）：
+
+- **退出收尾**：某 agent 的 PID 集合由非空变空 → 立即对该 agent 做一次 `reason=agent-exit` 入库（不受启动防抖限制，退出是稀疏事件），把退出前的会话记录补齐；随后从 `_deferred` 丢弃该 agent 的更新活动，`_active` 移除它。
+- **线程自行结束**：当所有 agent 进程都不在、没有 deferred 信号、没有 pending 时，`should_finish()` 为真，watcher 线程跳出循环并结束，写一条 `launch_watch_stopped`。**不再有更新线程常驻**；`GET /v2/database/status` 的 `launchWatch` 显示 `stopped-no-agents`。
+- **懒唤醒 + 观察窗口**：停止后任意 HTTP 访问会经 `note_activity()` → `ensure_running()` 重新拉起 watcher（`launch_watch_rearmed`）。唤醒后保留 `rearm_grace`（默认 30 秒）观察窗口，窗口内即使无 agent 也不立即停止——否则「刚唤醒、agent 随后启动」会被漏掉。窗口内检测到 launch 即回到正常生命周期；窗口到期仍无 agent 则再次自行结束。
+- 停止/唤醒/收尾都在 `ingest-log.jsonl` 留痕：`launch_watch_stopped`、`launch_watch_rearmed`、`agent-exit`；`status()` 另给 `launchWatch` 与 `lastExitIngestAt`。
+
 ## 端点与命令
 
 | 入口 | 行为 |
 |---|---|
-| `GET /v2/database/status` | 库根、分类计数、缓存文件数、pending、上次入库时间、触发配置；只读 token 可访问 |
+| `GET /v2/database/status` | 库根、分类计数、缓存文件数、pending、上次入库时间、触发配置、`launchWatch`、`lastExitIngestAt`；只读 token 可访问 |
 | `POST /v2/database/ingest` | 手动触发一次全量入库；**需 full token**，只读 token 返回 403 |
 | `--ingest-now` | 一次入库后退出；不启 HTTP 服务、不需要 token |
 | `--no-launch-watch` | 关掉启动监听，只留访问更新与手动入库 |
 
-新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--cache-max-events`（默认 2000）；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
+新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--launch-rearm-grace`（默认 30）、`--cache-max-events`（默认 2000）；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
 
 ## 边界
 
@@ -101,4 +110,5 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 - 连续两次 `read agent=trae` → `source=local-database`、`databaseHit=true`、`cachedAt` 不变（纯库命中）。
 - 删掉该缓存后读取 → `source=agent-ndjson`、`databaseUpdated=true`，缓存文件被重建且 events 一致；再读 → 重新库命中。
 - 只读 token 调 `/v2/database/ingest` → 403 `readonly_token`；v1 `/sessions` 仍返回 23 个 DSH 会话。
-- 单测 88/88（v1 56 + session_index 13 + server 3 + local_db 16）。
+- **启停闭环**（用 `FUNCTION_BRIDGE_AGENT_PROCESSES` 把一个短命进程映射成某个 agent 来模拟）：`agent-exit` 收尾入库 → `launch_watch_stopped` → HTTP 访问 `launch_watch_rearmed` → 新 PID 触发 `agent-launch` → 再次 `agent-exit` → `launch_watch_stopped`，全部在 `ingest-log.jsonl` 中按顺序留痕；`/v2/database/status` 的 `trigger.exitPolicy=final-ingest-then-stop`。验证后临时 bridge 已关闭，未设常驻。
+- 单测 91/91（v1 56 + session_index 13 + server 3 + local_db 19）。

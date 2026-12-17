@@ -67,13 +67,14 @@ python -m function_bridge.server --port 8765
 --ingest-tick           启动信号轮询间隔，默认 5
 --cache-max-events      超过该事件数则不缓存正文，默认 2000
 --no-launch-watch       关闭 agent 启动监听
+--launch-rearm-grace    watcher 被访问唤醒后的观察窗口秒数，默认 30
 --ingest-now            只跑一次入库后退出（不启服务、不需 token）
 DSH_TUI_INJECT_DIR      覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
 FUNCTION_BRIDGE_DATABASE        同 --database
 FUNCTION_BRIDGE_AGENT_PROCESSES 覆盖 agent 进程名提示，格式 "agent=name,name;..."
 ```
 
-本地数据库按 agent 分类建文件夹，访问时优先读库、miss 时回写，批量更新在任何 agent 启动时触发。详见[本地数据库](docs/local-database.md)。
+本地数据库按 agent 分类建文件夹，访问时优先读库、miss 时回写，批量更新在任何 agent 启动时触发；agent 退出时做最后一次收尾入库并结束更新线程。详见[本地数据库](docs/local-database.md)。
 
 ## 客户端示例
 
