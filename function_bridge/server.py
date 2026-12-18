@@ -46,6 +46,7 @@ try:  # package import (`python -m function_bridge.server`)
     from .trae_cloud import sync_trae_cloud
     from .workbuddy_cloud import sync_workbuddy_cloud
     from .redact import redact_events, redact_text
+    from .recall import build_recall_query, clean_recall_text, recall
     from .local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
         DEFAULT_STALE_AFTER, rotate_log_if_needed,
@@ -65,6 +66,7 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
     from trae_cloud import sync_trae_cloud
     from workbuddy_cloud import sync_workbuddy_cloud
     from redact import redact_events, redact_text
+    from recall import build_recall_query, clean_recall_text, recall
     from local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
         DEFAULT_STALE_AFTER, rotate_log_if_needed,
@@ -1064,6 +1066,36 @@ class Handler(BaseHTTPRequestHandler):
         key = str(self.bridge.token or "function-bridge").encode("utf-8")
         return hmac.new(key, query.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
+    def _recall_session_events(self, agent: str, raw_id: str
+                               ) -> tuple[list[dict[str, Any]] | None, str | None,
+                                          dict[str, Any] | None]:
+        """Read-only tail source for recall (never writes cache/meta)."""
+        if agent == "dsh":
+            try:
+                summary = read_session_log(self.bridge.dsh_home, raw_id, scope="summary")
+                histogram = summary.get("typeHistogram") or {}
+                message_count = sum(int(histogram.get(kind, 0) or 0)
+                                    for kind in ("user/message", "assistant/message"))
+                start = max(0, message_count - 50)
+                result = read_session_log(
+                    self.bridge.dsh_home, raw_id, scope="messages", limit=50,
+                    offset=start, cache_dir=self.bridge.root / "dsh-frame-cache")
+            except ReadError as error:
+                return None, None, {"error": error.code, "message": error.message}
+            return result.get("events") or [], canonical_id("dsh", raw_id), None
+        if self.bridge.index is None:
+            return None, None, {"error": "index_disabled",
+                                "message": "recall needs a session index"}
+        record = self.bridge.index.get(agent, raw_id)
+        if record is None or record.state == "deleted":
+            return None, None, {"error": "not_found", "agent": agent, "sessionId": raw_id}
+        cached = (self.bridge.db.read_cached(agent, record.canonical_id)
+                  if self.bridge.db is not None else None)
+        if cached is not None:
+            return list(cached.get("events") or []), record.canonical_id, None
+        events, _, _, _ = collect_events(record)
+        return events, record.canonical_id, None
+
     def _auth_level(self) -> str | None:
         """Return 'full', 'readonly', 'agent:<name>', or None."""
         scope = self._scope()
@@ -1251,6 +1283,110 @@ class Handler(BaseHTTPRequestHandler):
             result["staleHint"] = fresh.get("staleHint")
             self.bridge._audit("search", queryLength=len(query),
                                queryHmac=self._query_hmac(query), agents=agents,
+                               returned=result.get("returned"), redacted=redact)
+            self._send(200, result)
+            return
+        if parsed.path == "/v2/recall":
+            if self.bridge.db is None:
+                self._send(400, {"error": "database_disabled"})
+                return
+            body = self._json_body() or {}
+            scope = self._scope() or {}
+            scope_agent = scope.get("agent")
+            allowed_set = self._scope_agents()
+            requested = body.get("agents")
+            if requested is not None:
+                if isinstance(requested, str):
+                    requested = [requested]
+                if not isinstance(requested, list) or not requested:
+                    self._send(400, {"error": "bad_request",
+                                     "message": "agents must be a non-empty string or list"})
+                    return
+                unknown = [agent for agent in requested if agent not in AGENT_IDS]
+                if unknown:
+                    self._send(400, {"error": "unknown_agent", "agent": unknown[0]})
+                    return
+                bad = [agent for agent in requested if agent not in allowed_set]
+                if bad:
+                    self._send(403, {"error": "agent_not_allowed", "agent": bad[0]})
+                    return
+                selected = set(requested) & allowed_set
+                agents = [agent for agent in AGENT_IDS if agent in selected]
+            else:
+                agents = [agent for agent in AGENT_IDS if agent in allowed_set]
+            if not agents:
+                self._send(403, {"error": "agent_not_allowed"})
+                return
+
+            def _int_arg(name: str, default: int, low: int, high: int) -> int:
+                try:
+                    value = int(body.get(name, default))
+                except (TypeError, ValueError):
+                    value = default
+                return max(low, min(high, value))
+
+            limit = _int_arg("limit", 5, 1, 20)
+            max_snippet = _int_arg("maxSnippetChars", 400, 80, 2000)
+            max_query = _int_arg("maxQueryChars", 1200, 100, 4000)
+            max_events = _int_arg("maxEvents", 8, 1, 50)
+            warnings: list[str] = []
+            query_source = "text"
+            events_used = 0
+            exclude: tuple[str, str] | None = None
+            query_text = ""
+            raw_text = body.get("text")
+            if isinstance(raw_text, str) and raw_text.strip():
+                query_text = clean_recall_text(raw_text)
+                query_source = "text"
+            elif body.get("messages") is not None:
+                messages = body.get("messages")
+                if not isinstance(messages, list):
+                    self._send(400, {"error": "bad_request",
+                                     "message": "messages must be a list"})
+                    return
+                built = build_recall_query(messages, max_events=max_events,
+                                           max_chars=max_query)
+                query_text = built["query"]
+                events_used = built["eventsUsed"]
+                query_source = "messages"
+            elif body.get("sessionId"):
+                raw_id = str(body.get("sessionId"))
+                current_agent = str(body.get("agent") or scope_agent or "dsh")
+                if current_agent not in AGENT_IDS:
+                    self._send(400, {"error": "unknown_agent", "agent": current_agent})
+                    return
+                if current_agent not in allowed_set:
+                    self._send(403, {"error": "agent_not_allowed", "agent": current_agent})
+                    return
+                if not id_matches(current_agent, raw_id):
+                    self._send(400, {"error": "invalid_sessionId", "agent": current_agent})
+                    return
+                events, canonical, error = self._recall_session_events(current_agent, raw_id)
+                if error is not None:
+                    code = 404 if error.get("error") in {"not_found", "no_session_log"} else 400
+                    self._send(code, error)
+                    return
+                exclude = (current_agent, str(canonical))
+                built = build_recall_query(events or [], max_events=max_events,
+                                           max_chars=max_query)
+                query_text = built["query"]
+                events_used = built["eventsUsed"]
+                query_source = "session-tail"
+            else:
+                self._send(400, {"error": "bad_request",
+                                 "message": "recall needs sessionId, messages or text"})
+                return
+            redact = bool(body.get("redact")) or scope.get("level") != "full"
+            result = recall(
+                self.bridge.db, query_text, agents=agents, exclude=exclude,
+                limit=limit, max_snippet_chars=max_snippet, redact=redact,
+                query_source=query_source, events_used=events_used, warnings=warnings)
+            fresh = self.bridge.db.staleness()
+            result["databaseStale"] = bool(fresh.get("stale"))
+            result["staleHint"] = fresh.get("staleHint")
+            self.bridge._audit("recall", queryLength=len(query_text),
+                               queryHmac=self._query_hmac(query_text), agents=agents,
+                               querySource=query_source,
                                returned=result.get("returned"), redacted=redact)
             self._send(200, result)
             return

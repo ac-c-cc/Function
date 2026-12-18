@@ -248,8 +248,19 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - Trae / WorkBuddy 的 `_get_json` 对 HTTP `429/500/502/503/504` 重试 3 次，退避 0.5s/1s（优先遵守 `Retry-After`，单次上限 2s）；401/403 仍直接归类 `token_expired`，网络异常仍立即归类 `network`。
 - 云端同步保持顺序执行（并发度为 1），不会并发压测云端接口。
 
+### 阶段 5：`/v2/recall` 自动召回
+
+- 新增 `POST /v2/recall`（`function_bridge/recall.py` + `server.py`），输入三种来源：
+  - `sessionId` + `agent`：读取当前会话尾部最近消息（DSH 用 summary 的类型直方图计算 messages 偏移后只读尾部；其他 agent 优先读缓存，未命中直接扫描源但不写缓存），响应 `querySource=session-tail`，并自动从候选中排除当前会话。
+  - `messages`：`[{role, text}]`，仅保留 `user`/`assistant`，响应 `querySource=messages`。
+  - `text`：显式文本，响应 `querySource=text`。
+- 查询构造（`build_recall_query` / `clean_recall_text`）：只取末尾 `maxEvents`（默认 8）条人类/助手文本，截取末尾 `maxQueryChars`（默认 1200）字符；剔除 `<system-reminder>`/`environment_context`/`recall`/`memory` 块，以及 `# AGENTS.md`、`reconstructed-memory`、`Previous conversation summary`、`[tool:` 等注入/工具标记行，避免工具输出和上一轮 recall 结果自我强化。
+- 检索与返回（`recall()`）：复用 `db.search_bodies` 的多通道 RRF + FTS5 候选池（按 `limit*3` 扩大后过滤当前会话、按首个 snippet 内容去重、截断到 `limit`，默认 5、上限 20）；每个候选返回 `agent/sessionId/title/workspace/fidelity/cachedAt/rankScore/channels/snippets/source`；snippet 通过 `db.read_cached` 定位到命中事件并带 `eventSeq`/`role`，长度受 `maxSnippetChars`（默认 400）限制。
+- 权限与隐私：沿用 token scope 的 agent allowlist（`agents` 只能取 scope 内 agent，越权 403）；非 full token 或 `redact=true` 时对 snippet 走 `redact_text`；`empty_query` 返回空候选并带 `warnings`；`/v2/recall` 审计事件只记录 `queryLength`、`queryHmac`、`agents`、`querySource`、`returned`、`redacted`，不记录原始文本；全程只读，不写会话/缓存/数据库，不调用 LLM。
+- 实测（真实 DSH 会话尾部）：正确剔除注入文本，生成查询并召回相关历史会话（含“查询进程退出相关说明”）；单元测试 `tests/test_recall.py` 6 项覆盖查询清洗、尾部来源、当前会话排除、messages/text/脱敏、参数校验与只读 token。
+
 ### 实测（2026-12-18 生产库）
 
 - 重新 `--ingest-now` + `force_body=True`：108 条记录（dsh 45、workbuddy 19、codebuddy 3、trae 29、orca 12）；覆盖报告（`scripts/eval_search.py --database E:\function\bridge\database`）：72 个可检索正文（66.7%）、36 个 metadata-only——dsh 24/45、workbuddy 18/19、codebuddy 1/3、trae 29/29、orca 0/12。
 - 生产 `search.db` 已生成（约 27MB，72 行），`/v2/database/status` 的 `searchIndex` 可见；`eval_search.py` fixture 指标与无答案误报保持通过。
-- 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项、`tests/test_adapter_contracts.py` 5 项、`tests/test_cursor.py` 2 项；read_driver 新增帧索引 2 项；云端防误删新增 5 项、429 重试 1 项；全量单测 166 项通过。
+- 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项、`tests/test_adapter_contracts.py` 5 项、`tests/test_cursor.py` 2 项、`tests/test_recall.py` 6 项；read_driver 新增帧索引 2 项；云端防误删新增 5 项、429 重试 1 项；全量单测 172 项通过。

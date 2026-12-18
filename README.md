@@ -107,6 +107,8 @@ FUNCTION_BRIDGE_AGENT_TOKENS    per-agent 只读 token，格式 "trae=tokenA,orc
 
 **读取与检索**：`read` 响应带 `snapshotId`、`cacheVersion` 与 `nextCursor`（绑定快照身份；`head`/`tail` 分页可用 `cursor` 续读，快照变化时返回 `cursor_stale` 警告并重新从起点读）。DSH zstd 日志使用 `<bridge>/dsh-frame-cache` 中的派生帧索引（按路径/大小/mtime 失效；summary 不解压，事件窗口只解压所需帧；索引不含正文）。`/v2/search` 使用多通道 RRF 排序与派生 FTS5 索引（`searchBackend=sqlite-fts5|json-scan`，旧 `terms`/`matches`/`score` 语义不变），离线评测用 `python scripts/eval_search.py --mode both`，FTS5 体积/延迟对比用 `python scripts/fts5_spike.py`。
 
+**自动召回**：`POST /v2/recall` 接受 `sessionId`（读取当前会话尾部，自动排除当前会话）、`messages` 或 `text`，只从 user/assistant 文本构造查询（剔除工具输出、reasoning、`system-reminder`/记忆注入/上一轮 recall 结果），复用多通道检索返回候选会话与带 `eventSeq` 的命中片段；支持 `limit`（默认 5，上限 20）、`maxSnippetChars`（默认 400）、`maxQueryChars`（默认 1200）、`maxEvents`（默认 8）、`agents` 与 `redact`。响应带 `querySource`、`queryTokens`、`candidates`、`warnings`（如 `empty_query`），审计只记查询长度与 HMAC，不落原始对话文本；只读、不改会话或缓存，不调用 LLM。
+
 ## 客户端示例
 
 健康检查：
