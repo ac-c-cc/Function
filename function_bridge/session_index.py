@@ -379,6 +379,57 @@ def enumerate_json_profile(home: Path, profile: JsonProfile) -> list[SessionReco
     return list(by_id.values())
 
 
+# ---- TRAE cloud snapshot adapter --------------------------------------------
+
+def enumerate_trae_cloud(cloud_dir: Path) -> list[SessionRecord]:
+    """Enumerate bridge-owned Trae cloud snapshots (written by trae_cloud.py).
+
+    A cloud snapshot is a normal NDJSON part, so the index treats it like any
+    other source file: the stat-based fingerprint invalidates the body cache
+    when the snapshot is rewritten after a cloud update.
+    """
+    cloud_dir = Path(cloud_dir)
+    index_path = cloud_dir / "index.json"
+    if not index_path.is_file():
+        return []
+    try:
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    sessions = doc.get("sessions") if isinstance(doc, dict) else None
+    if not isinstance(sessions, dict):
+        return []
+    out: list[SessionRecord] = []
+    for sid, meta in sessions.items():
+        if not isinstance(meta, dict) or not id_matches("trae", str(sid)):
+            continue
+        snapshot = cloud_dir / f"{sid}.jsonl"
+        if not snapshot.is_file():
+            continue
+        part = _part(snapshot, "primary")
+        cid = canonical_id("trae", str(sid))
+        fidelity = "full" if part.size > 0 else "metadata"
+        out.append(SessionRecord(
+            agent="trae",
+            canonical_id=cid,
+            alias_ids=aliases("trae", cid),
+            title=meta.get("title"),
+            workspace=meta.get("workspace"),
+            created_at=meta.get("createdAt"),
+            updated_at=meta.get("updatedAt"),
+            message_count=meta.get("messageCount"),
+            fidelity=fidelity,
+            body_available=part.size > 0,
+            readable_fields=["title", "workspace", "messages"] if part.size > 0 else ["title"],
+            supported_scopes=list(SUPPORTED_SCOPES.get(fidelity, ())),
+            state="active" if part.size > 0 else "unreadable",
+            degraded=False,
+            primary_location=str(snapshot),
+            parts=[part],
+        ))
+    return out
+
+
 # ---- DSH adapter (bespoke: zstd + projection) -------------------------------
 
 def enumerate_dsh(home: Path) -> list[SessionRecord]:
@@ -432,6 +483,83 @@ def enumerate_dsh(home: Path) -> list[SessionRecord]:
     return out
 
 
+def enumerate_orca(home: Path) -> list[SessionRecord]:
+    """Metadata-only adapter for Orca's session-domain SQLite database.
+
+    Orca keeps its own session records in
+    `%APPDATA%/Orca/agent-session-domain.db` (table `agent_session_records`).
+    The database is opened read-only; message bodies belong to the provider
+    (Claude / CodeBuddy) and are not exposed here, so records are metadata-only.
+    """
+    import sqlite3
+
+    override = os.environ.get("FUNCTION_BRIDGE_ORCA_DB")
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override))
+    candidates.append(home / "AppData" / "Roaming" / "Orca" / "agent-session-domain.db")
+    # Only fall back to the process APPDATA for the real user home so tests
+    # (and alternate homes) never read the live machine's Orca database.
+    try:
+        real_home = Path.home()
+    except Exception:
+        real_home = None
+    appdata = os.environ.get("APPDATA")
+    if appdata and real_home is not None and home.resolve() == real_home.resolve():
+        candidates.append(Path(appdata) / "Orca" / "agent-session-domain.db")
+    db_path = next((p for p in candidates if p.is_file()), None)
+    if db_path is None:
+        return []
+    rows: list[Any] = []
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = list(con.execute("SELECT session_id, record_json FROM agent_session_records"))
+    except sqlite3.Error:
+        rows = []
+    finally:
+        con.close()
+    out: list[SessionRecord] = []
+    for session_id, record_json in rows:
+        if not isinstance(session_id, str) or not id_matches("orca", session_id):
+            continue
+        try:
+            doc = json.loads(record_json) if isinstance(record_json, str) else {}
+        except ValueError:
+            doc = {}
+        if not isinstance(doc, dict):
+            doc = {}
+        cid = canonical_id("orca", session_id)
+        location = doc.get("location") if isinstance(doc.get("location"), dict) else {}
+        workspace = None
+        ws = location.get("workspaceId")
+        if isinstance(ws, str) and ws:
+            workspace = ws.split("::", 1)[1] if "::" in ws else ws
+        title = doc.get("conversationName")
+        if not isinstance(title, str) or not title.strip():
+            title = None
+        out.append(SessionRecord(
+            agent="orca",
+            canonical_id=cid,
+            alias_ids=aliases("orca", cid),
+            title=title,
+            workspace=workspace,
+            created_at=_utc(doc.get("createdAt")),
+            updated_at=_utc(doc.get("updatedAt")),
+            fidelity="metadata",
+            body_available=False,
+            readable_fields=["title", "cwd"],
+            supported_scopes=list(SUPPORTED_SCOPES["metadata"]),
+            state="unreadable",
+            format_version=str(doc.get("schemaVersion")) if doc.get("schemaVersion") is not None else None,
+            degraded=True,
+            primary_location=str(db_path),
+        ))
+    return out
+
+
 def _title_from_rows(rows: dict[str, Any]) -> str | None:
     for key in ("title", "titleInput"):
         row = rows.get(key)
@@ -473,6 +601,8 @@ class SessionIndex:
         self.records: dict[tuple[str, str], SessionRecord] = {}
         self._fingerprints: dict[tuple[str, str], tuple[tuple[int, int, int, str], ...]] = {}
         self._tombstones: set[tuple[str, str]] = set()
+        # Optional bridge-owned Trae cloud snapshot dir (<database>/trae/cloud).
+        self.trae_cloud_dir: Path | None = None
         # HTTP request threads read the index while the watcher/ingest thread
         # refreshes it; every mutation and iteration goes through this lock.
         self._lock = threading.RLock()
@@ -581,9 +711,19 @@ class SessionIndex:
         # either ~/.dsh or ~. Derive the user home consistently.
         user_home = self.home.parent if self.home.name == ".dsh" else self.home
         rows: list[SessionRecord] = []
+        if agent == "orca":
+            return enumerate_orca(user_home)
         for profile in NDJSON_PROFILES:
             if profile.agent == agent:
                 rows.extend(enumerate_json_profile(user_home, profile))
+        if agent == "trae" and self.trae_cloud_dir is not None:
+            # Cloud snapshots carry full messages; they win over a local
+            # turn-summary record with the same id.
+            cloud = {rec.canonical_id: rec
+                     for rec in enumerate_trae_cloud(self.trae_cloud_dir)}
+            merged = [cloud.pop(rec.canonical_id, rec) for rec in rows]
+            merged.extend(cloud.values())
+            rows = merged
         return rows
 
     def save(self) -> None:
@@ -661,5 +801,7 @@ __all__ = [
     "AGENT_IDS", "ID_PATTERNS", "FIDELITIES", "NDJSON_PROFILES",
     "JsonProfile", "SessionPart", "SessionRecord", "SessionIndex",
     "canonical_id", "aliases", "id_matches", "fidelity_rank",
-    "SUPPORTED_SCOPES", "enumerate_json_profile", "enumerate_dsh",
+    "SUPPORTED_SCOPES", "enumerate_json_profile", "enumerate_trae_cloud",
+    "enumerate_dsh",
+    "enumerate_orca",
 ]

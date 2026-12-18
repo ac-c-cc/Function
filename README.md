@@ -40,6 +40,8 @@ localhost HTTP（主通道）
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
 
+> **命名区分**：本仓库的 **Function bridge**（HTTP 127.0.0.1:8765，跨 agent 会话归档/命令交换）与 **dsh-model 插件的模型代理 bridge**（127.0.0.1:18317，`dsh-model.js bridge run`）是两个无关的组件，只是重名。dsh-model 的 bridge 不读写本仓库的 database。
+
 ## 启动
 
 ```bash
@@ -66,15 +68,38 @@ python -m function_bridge.server --port 8765
 --ingest-min-interval   agent 启动触发入库的防抖秒数，默认 60
 --ingest-tick           启动信号轮询间隔，默认 5
 --cache-max-events      超过该事件数则不缓存正文，默认 2000
+--dsh-cache-max-events  DSH 搜索缓存每会话最大文本事件数，默认 8000
+--stale-after-hours     库过期提示阈值（小时），默认 6
+--log-max-mb            append-only 日志轮转阈值（MB），默认 5（保留 .1/.2）
 --no-launch-watch       关闭 agent 启动监听
 --launch-rearm-grace    watcher 被访问唤醒后的观察窗口秒数，默认 30
+--exit-ingest-timeout   SIGINT/SIGTERM 退出收尾的总预算秒数，默认 5；0 关闭
 --ingest-now            只跑一次入库后退出（不启服务、不需 token）
+--trae-cloud-import     入库前同步 Trae CN 云端会话到 <database>/trae/cloud
 DSH_TUI_INJECT_DIR      覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
 FUNCTION_BRIDGE_DATABASE        同 --database
 FUNCTION_BRIDGE_AGENT_PROCESSES 覆盖 agent 进程名提示，格式 "agent=name,name;..."
+FUNCTION_BRIDGE_TRAE_CLOUD      设为 1/true/yes 时同 --trae-cloud-import
+FUNCTION_BRIDGE_TRAE_STORAGE    覆盖 Trae CN storage.json 路径
+FUNCTION_BRIDGE_ORCA_DB         覆盖 Orca agent-session-domain.db 路径
+FUNCTION_BRIDGE_AGENT_TOKENS    per-agent 只读 token，格式 "trae=tokenA,orca=tokenB"
 ```
 
-本地数据库按 agent 分类建文件夹，访问时优先读库、miss 时回写，批量更新在任何 agent 启动时触发；agent 退出时做最后一次收尾入库并结束更新线程。详见[本地数据库](docs/local-database.md)。
+本地数据库按 agent 分类建文件夹，访问时优先读库、miss 时回写，批量更新在任何 agent 启动时触发；agent 退出时做最后一次收尾入库并结束更新线程；bridge 自身收到 SIGINT/SIGTERM 时做一次有界收尾入库。详见[本地数据库](docs/local-database.md)。
+
+### 运行方式：按需启动、退出即收尾（不设后台常驻）
+
+**不会安装任何后台常驻服务**（不写 Run 键、不建计划任务、不注册 Windows 服务）。需要时启动，用完退出；完整规则见[按需启停规则](docs/on-demand-ops.md)。
+
+| 场景 | 命令 | 行为 |
+|---|---|---|
+| 前台启动服务 | `run-bridge.cmd`（等价于上面的 `python -m ...`） | 监听 127.0.0.1:8765；`Ctrl+C` 或 `stop-bridge.cmd` 时有界收尾入库后退出 |
+| 只刷新一次库 | `ingest-now.cmd` | `--ingest-now --trae-cloud-import`：约 1–2 秒灌完即退出，不起服务、不需要 token |
+| 让运行中的服务退出 | `stop-bridge.cmd` | 调 `POST /v2/shutdown`（需 full token）→ 收尾入库后退出 |
+
+**过期提示**：`/health`、`/v2/database/status`、`/v2/search` 和 cross-agent `read` 带 `stale` / `databaseStale` / `staleHint`；`client health` 与 `client db-status` 在库超过 `--stale-after-hours`（默认 6h）未刷新时向 stderr 打 WARNING。看到提示按需跑 `ingest-now.cmd` 或 `client ingest`，不引入后台轮询。
+
+**建库内容**：DB 现在缓存 NDJSON agents 的正文、**DSH 的文本事件**（仅用于全文检索，`kind=dsh-text-events`，读仍走 v1 `read_driver`）、以及 **Orca 元数据**（`agent-session-domain.db` 只读；Orca 消息正文由 provider 持有，未暴露，故 fidelity=metadata）。
 
 ## 客户端示例
 
@@ -82,6 +107,21 @@ FUNCTION_BRIDGE_AGENT_PROCESSES 覆盖 agent 进程名提示，格式 "agent=nam
 
 ```bash
 python -m function_bridge.client health
+```
+
+全文检索（按消息/摘要正文；只搜已缓存正文的会话，未缓存数量见 `sessionsWithoutBody`）：
+
+```bash
+python -m function_bridge.client search "dsh-model bridge" --limit 10
+python -m function_bridge.client search "bridge" --agent dsh --limit 5 --redact
+```
+
+库新鲜度 / 手动刷新 / 优雅退出（均需对应 token）：
+
+```bash
+python -m function_bridge.client db-status
+python -m function_bridge.client ingest
+python -m function_bridge.client shutdown
 ```
 
 列出会话：
@@ -117,10 +157,20 @@ GET  /sessions
 GET  /ack?id=<request-id>
 GET  /v2/sessions?agent=&workspace=&query=&limit=
 GET  /v2/database/status
+POST /v2/search
+POST /v2/shutdown
 POST /resolve
 POST /request
 POST /v2/database/ingest
 ```
+
+## 鉴权与脱敏
+
+- `FUNCTION_BRIDGE_TOKEN`：full token；唯一可 prompt/submit/ingest/shutdown 的凭证。
+- `FUNCTION_BRIDGE_READONLY_TOKEN`：只读 allowlist 内全部 agent（read/query/status/search）。
+- `FUNCTION_BRIDGE_AGENT_TOKENS`：`agent=token,agent=token`，每个 token **只读指定一个 agent**；访问其它 agent 返回 403 `agent_not_allowed`，`/v2/sessions`、`/v2/database/status` 也只展示该 agent。
+- `--allow-agents ...`：最外层 allowlist（缺省仅 DSH 且不建索引）。
+- **脱敏**：非 full token 调用 `read` / `search` 时默认对正文保守脱敏（Bearer、`sk-`、`ghp_`、`github_pat_`、`xox*`、`api_key=`/`password:` 等）；full token 可显式传 `redact: true`。响应带 `redacted`（替换次数），read 另带 warning `redacted`。审计不记正文；`search` 只记查询前 200 字。
 
 `/resolve` 请求体：
 
@@ -301,6 +351,7 @@ database/
 
 ## 文档
 
+- [按需启停规则（无后台常驻）](docs/on-demand-ops.md)
 - [Orca 正确沟通方式](docs/orca-communication.md)
 - [跨 Agent 交换设计结论](docs/cross-agent-design.md)
 - [2026-12-09 会话归档（仅限此次搭建）](docs/session-archive-2026-12-09.md)

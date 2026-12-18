@@ -63,6 +63,8 @@
 - `FUNCTION_BRIDGE_TOKEN`：主凭证，权限不变。
 - `FUNCTION_BRIDGE_READONLY_TOKEN`（可选）：只能 `read/query/status`；`prompt/delete_session` 等写操作返回 403 `readonly_token`。
 - `--allow-agents dsh workbuddy ...`：per-agent allowlist，**默认仅 dsh 且不建索引**（不传该参数时 v1 行为逐字节相同）。
+- `FUNCTION_BRIDGE_AGENT_TOKENS`（2026-12-18）：`agent=token,agent=token`，每把 token 只读唯一一个 agent；对其它 agent 的 read/search/resolve/sessions 均返回 403 `agent_not_allowed`，作用域内响应字段也按该 agent 过滤。token 比较用 `hmac.compare_digest`。
+- **脱敏**（2026-12-18）：非 full token 的 read/search 默认脱敏（Bearer、`sk-`、`ghp_`、`github_pat_`、`xox*`、`api_key=`/`password:` 等），full token 可传 `redact: true`；响应 `redacted` 为替换次数，read 额外加 `warnings: ["redacted"]`。见 `function_bridge/redact.py`。
 - 理由：统一 token 一旦能读五类历史，就从"能投递 prompt"升级为"通读全部 agent 历史"，故 P0 即带上 allowlist 与只读 token 分离。
 - 审计 `_audit("read")` 补记 `agent`/`fidelity`；正文从不进审计。
 
@@ -79,8 +81,9 @@
 
 ## 未做 / 下一步
 
-- **Orca adapter**（P2）：当前 `enumerate_dsh` 之外的 agent 中 Orca 为 0。参照 `ai-vault/session-search.sqlite` 的 `sessions.agent` + `files.byte_offset/prefix_hash/state/fail_count` 设计，但不直接读它。
+- **Orca adapter（2026-12-18 已实现，metadata-only）**：`enumerate_orca` 只读 `%APPDATA%/Orca/agent-session-domain.db`（`mode=ro`）的 `agent_session_records`，取标题（conversationName）、workspace（location.workspaceId 去掉前缀）、时间、provider；消息正文由 provider（Claude/CodeBuddy）持有，未暴露，因此 fidelity=metadata。本机已可索引 12 条 Orca 会话。
 - **TRAE 正文**：本地只有逐日摘要，无逐条消息；`summary-only` 是能力上界，除非找到导出接口。
 - **声明式 profile 的更多 agent**：NDJSON + 字段映射的表已就位，加新 agent 优先加 profile 而非新模块。
 - **真实调用模式**：持久增量索引已按需求落地（分类文件夹数据库 + 访问优先 + agent 启动触发），继续观察谁在查、按什么查、查多深，以调整 `cacheMaxEvents` 与防抖间隔。
-- **DSH 正文缓存**：仍由 v1 `read_driver` 解压 zstd；若将来要让它也走库，需单独设计 zstd 解压结果的归一化缓存，不能复用 NDJSON 路径。
+- **DSH 文本缓存（2026-12-18）**：读仍由 v1 `read_driver`；为全文检索单独缓存文本事件（`kind=dsh-text-events`，默认每会话 8000 条、解压上限 64MB）。
+- **全文检索（2026-12-18）**：`POST /v2/search`（`{"query":"...","agent":"dsh"|"agents":[...],"limit":20,"redact":true}`）+ `client search`；扫描已缓存正文（消息文本、Trae summary 字段、DSH 文本事件），多词 AND、标题/workspace 加权、返回 snippets 与 `sessionsWithoutBody`。未缓存会话不会被当作「无匹配」隐瞒。

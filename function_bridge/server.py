@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hmac
 import json
 import os
 import re
+import signal
+import threading
 import time
 import unicodedata
 import uuid
@@ -38,6 +41,12 @@ try:  # package import (`python -m function_bridge.server`)
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event,
     )
+    from .trae_cloud import sync_trae_cloud
+    from .redact import redact_events, redact_text
+    from .local_db import (
+        DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
+        DEFAULT_STALE_AFTER, rotate_log_if_needed,
+    )
 except ImportError:  # direct script execution (`python function_bridge/server.py`)
     from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
     from read_driver import ReadError, read_session_log
@@ -49,6 +58,12 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
         DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event,
+    )
+    from trae_cloud import sync_trae_cloud
+    from redact import redact_events, redact_text
+    from local_db import (
+        DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
+        DEFAULT_STALE_AFTER, rotate_log_if_needed,
     )
 
 SESSION_ID_RE = re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -187,7 +202,8 @@ class Bridge:
                  session_index: SessionIndex | None = None,
                  allowed_agents: Iterable[str] | None = None,
                  read_only_token: str | None = None,
-                 local_db: LocalDatabase | None = None) -> None:
+                 local_db: LocalDatabase | None = None,
+                 agent_tokens: dict[str, str] | None = None) -> None:
         """v1 signature is unchanged: all new arguments are optional.
 
         ``session_index`` enables the cross-agent metadata layer; without it
@@ -209,6 +225,12 @@ class Bridge:
         self.db = local_db
         self.allowed_agents = frozenset(allowed_agents) if allowed_agents is not None else frozenset({"dsh"})
         self.read_only_token = read_only_token
+        # Optional per-agent read-only tokens (env FUNCTION_BRIDGE_AGENT_TOKENS):
+        # {agent: token} so a caller can read exactly one agent's history.
+        self.agent_tokens: dict[str, str] = {
+            str(agent): str(token) for agent, token in (agent_tokens or {}).items()
+            if token
+        }
         for directory in (self.inbox, self.outbox, self.queue):
             directory.mkdir(parents=True, exist_ok=True)
         # Submit delivery goes through dsh-tui's own injection channel
@@ -231,8 +253,34 @@ class Bridge:
 
     def _audit(self, event: str, **fields: Any) -> None:
         row = {"at": utc_now(), "event": event, **fields}
-        with self.audit.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        try:
+            rotate_log_if_needed(self.audit)
+            with self.audit.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def scope_for_token(self, supplied: str | None) -> dict[str, Any] | None:
+        """Resolve a bearer credential into {level, agent, agents}.
+
+        level: 'full' (all operations), 'readonly' (all allowed agents, read
+        only), 'agent' (read-only, scoped to one agent). None = unauthorized.
+        """
+        if not supplied:
+            return None
+
+        def _same(given: str, expected: str | None) -> bool:
+            return bool(expected) and hmac.compare_digest(
+                given.encode("utf-8"), expected.encode("utf-8"))
+
+        if _same(supplied, self.token):
+            return {"level": "full", "agent": None, "agents": None}
+        if _same(supplied, self.read_only_token):
+            return {"level": "readonly", "agent": None, "agents": None}
+        for agent, token in self.agent_tokens.items():
+            if _same(supplied, token):
+                return {"level": "agent", "agent": agent, "agents": frozenset({agent})}
+        return None
 
     def sessions(self) -> list[dict[str, Any]]:
         root = self.dsh_home / "sessions"
@@ -534,7 +582,7 @@ class Bridge:
         return "failed", result
 
     def _read_session(self, req: dict[str, Any], rows: list[dict[str, Any]],
-                       action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                       action: dict[str, Any], redact: bool = False) -> tuple[str, dict[str, Any]]:
         """Read-only window into a durable session log (see read_driver.py).
 
         The audit line records ids/counts only -- never event text.
@@ -557,13 +605,17 @@ class Bridge:
             )
         except ReadError as error:
             return "failed", {"error": error.code, "message": error.message}
+        if redact:
+            redacted_events, redacted_count = redact_events(result.get("events") or [])
+            result["events"] = redacted_events
+            result["redacted"] = redacted_count
         self._audit("read", requestId=req["id"], sessionId=session_id,
                     scope=result["scope"], location=result["location"],
                     returned=result["returned"], matchedEvents=result["matchedEvents"])
         return "done", result
 
     def _read_cross_agent(self, req: dict[str, Any], action: dict[str, Any],
-                          agent: str) -> tuple[str, dict[str, Any]]:
+                          agent: str, scope: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         """Bounded read for non-DSH agents via the session index.
 
         Fidelity is per-session: a turn-summary agent returns normalised
@@ -575,6 +627,10 @@ class Bridge:
                               "message": "cross-agent read needs a session index"}
         if agent not in self.allowed_agents:
             return "failed", {"error": "agent_not_allowed", "agent": agent}
+        scope_agents = (scope or {}).get("agents")
+        if scope_agents is not None and agent not in scope_agents:
+            return "failed", {"error": "agent_not_allowed", "agent": agent}
+        redact = bool(action.get("redact")) or bool(scope and scope.get("level") != "full")
 
         raw_id = str(req["target"].get("sessionId") or "")
         if not raw_id:
@@ -669,6 +725,11 @@ class Bridge:
         if len(window) < len(events) - offset:
             truncated_by = truncated_by or "limit"
 
+        redacted_count = 0
+        if redact:
+            window, redacted_count = redact_events(window)
+            warnings.append("redacted")
+        stale = self.db.staleness() if self.db is not None else None
         result: dict[str, Any] = {
             "agent": agent,
             "canonicalSessionId": record.canonical_id,
@@ -692,6 +753,9 @@ class Bridge:
             "truncatedBy": truncated_by,
             "partialLastLine": partial_last_line,
             "warnings": warnings,
+            "redacted": redacted_count,
+            "databaseStale": bool(stale and stale.get("stale")),
+            "staleHint": (stale or {}).get("staleHint"),
             "events": window,
         }
         if scope == "metadata":
@@ -712,10 +776,18 @@ class Bridge:
         action = req["action"]
         action_type = action["type"]
         agent = str(req.get("agent") or "dsh")
+        auth = req.get("auth") if isinstance(req.get("auth"), dict) else {}
+        scope = self.scope_for_token(str(auth.get("token") or ""))
+        scoped_agent = (scope or {}).get("agent")
+        if scoped_agent is not None and agent != scoped_agent:
+            return "failed", {"error": "agent_not_allowed", "agent": agent,
+                              "message": "this token is scoped to another agent"}
+        read_redact = (bool(action.get("redact"))
+                       or bool(scope and scope.get("level") != "full"))
 
         # Cross-agent read never goes through _session_rows (DSH-only index).
         if agent != "dsh" and action_type == "read":
-            return self._read_cross_agent(req, action, agent)
+            return self._read_cross_agent(req, action, agent, scope=scope)
         # Cross-agent query/resolve also bypasses the DSH-only index.
         if agent != "dsh" and action_type == "query":
             if self.index is None:
@@ -736,7 +808,7 @@ class Bridge:
             return "failed", {"error": error, "candidates": rows[:10] if error == "ambiguous_target" else None}
 
         if action_type == "read":
-            return self._read_session(req, rows, action)
+            return self._read_session(req, rows, action, redact=read_redact)
 
         if action_type == "query":
             query = action.get("query", {})
@@ -882,20 +954,30 @@ class Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         return self._auth_level() is not None
 
-    def _auth_level(self) -> str | None:
-        """Return 'full', 'readonly', or None.
-
-        A separate read-only token can read/query but never prompt/submit or
-        delete. Without one configured, behaviour is exactly v1 (one token).
-        """
+    def _scope(self) -> dict[str, Any] | None:
         header = self.headers.get("Authorization", "")
         supplied = header[7:] if header.startswith("Bearer ") else header
         supplied = supplied or self.headers.get("X-Function-Token", "")
-        if supplied == self.bridge.token:
+        return self.bridge.scope_for_token(supplied)
+
+    def _auth_level(self) -> str | None:
+        """Return 'full', 'readonly', 'agent:<name>', or None."""
+        scope = self._scope()
+        if scope is None:
+            return None
+        if scope["level"] == "full":
             return "full"
-        if self.bridge.read_only_token and supplied == self.bridge.read_only_token:
+        if scope["level"] == "readonly":
             return "readonly"
-        return None
+        return "agent:" + str(scope["agent"])
+
+    def _scope_agents(self) -> set[str]:
+        """Agents this credential may see: allowlist intersected with token scope."""
+        scope = self._scope() or {}
+        allowed = set(self.bridge.allowed_agents)
+        if scope.get("agents") is not None:
+            allowed &= set(scope["agents"])
+        return allowed
 
     def _json_body(self) -> Any:
         length = int(self.headers.get("Content-Length", "0"))
@@ -909,8 +991,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/health":
-            self._send(200, {"ok": True, "service": "function-bridge", "at": utc_now(),
-                             "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())}})
+            payload: dict[str, Any] = {
+                "ok": True, "service": "function-bridge", "at": utc_now(),
+                "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())},
+            }
+            if self.bridge.db is not None:
+                fresh = self.bridge.db.staleness()
+                payload["database"] = {
+                    "enabled": True,
+                    "stale": fresh["stale"],
+                    "lastIngestAt": fresh["lastIngestAt"],
+                    "lastIngestAgeSec": fresh["lastIngestAgeSec"],
+                    "staleAfterSec": fresh["staleAfterSec"],
+                    "staleHint": fresh["staleHint"],
+                }
+            else:
+                payload["database"] = {"enabled": False}
+            self._send(200, payload)
             return
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})
@@ -937,7 +1034,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.bridge.db is None:
                 self._send(200, {"database": "disabled"})
                 return
-            self._send(200, self.bridge.db.status())
+            payload = self.bridge.db.status()
+            scope = self._scope() or {}
+            if scope.get("agents") is not None:
+                allowed = set(scope["agents"])
+                payload["agents"] = {a: n for a, n in payload.get("agents", {}).items() if a in allowed}
+                payload["agentsDetail"] = {a: d for a, d in payload.get("agentsDetail", {}).items() if a in allowed}
+                payload["scope"] = sorted(allowed)
+            self._send(200, payload)
             return
         if parsed.path == "/v2/sessions":
             bridge = self.bridge
@@ -952,21 +1056,23 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(params.get("limit", [50])[0])
             except (TypeError, ValueError):
                 limit = 50
-            allowed = [a for a in AGENT_IDS if a in bridge.allowed_agents]
+            allowed_set = self._scope_agents()
+            allowed = [a for a in AGENT_IDS if a in allowed_set]
             if agent:
                 if agent not in AGENT_IDS:
                     self._send(400, {"error": "unknown_agent", "agent": agent})
                     return
-                if agent not in bridge.allowed_agents:
+                if agent not in allowed_set:
                     self._send(403, {"error": "agent_not_allowed", "agent": agent})
                     return
             rows = [r.to_dict() for r in bridge.index.query(
                 agent=agent, workspace=workspace, query=query, limit=limit)]
             counts: dict[str, int] = {}
             for row in bridge.index.query(limit=10000):
-                counts[row.agent] = counts.get(row.agent, 0) + 1
+                if row.agent in allowed_set:
+                    counts[row.agent] = counts.get(row.agent, 0) + 1
             agents = [{"agent": a, "sessions": counts.get(a, 0),
-                       "allowed": a in bridge.allowed_agents} for a in AGENT_IDS]
+                       "allowed": a in allowed_set} for a in AGENT_IDS]
             self._send(200, {"sessions": rows, "agents": agents,
                              "index": "enabled", "count": len(rows)})
             return
@@ -979,6 +1085,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.bridge.db is not None:
             self.bridge.db.note_activity()
+        if parsed.path == "/v2/shutdown":
+            if self._auth_level() != "full":
+                self._send(403, {"error": "readonly_token",
+                                 "message": "shutdown requires the full token"})
+                return
+            self._send(202, {"ok": True,
+                             "message": "shutdown requested; bounded final ingest runs before exit"})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if parsed.path == "/v2/database/ingest":
             if self.bridge.db is None:
                 self._send(400, {"error": "database_disabled"})
@@ -989,6 +1104,55 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, self.bridge.db.ingest(reason="manual"))
             return
+        if parsed.path == "/v2/search":
+            if self.bridge.db is None:
+                self._send(400, {"error": "database_disabled"})
+                return
+            body = self._json_body() or {}
+            query = str(body.get("query") or body.get("text") or "").strip()
+            if not query:
+                self._send(400, {"error": "bad_request", "message": "query is required"})
+                return
+            requested = body.get("agent") or body.get("agents")
+            if requested is not None:
+                if isinstance(requested, str):
+                    requested = [requested]
+                if not isinstance(requested, list) or not requested:
+                    self._send(400, {"error": "bad_request",
+                                     "message": "agent/agents must be a non-empty string or list"})
+                    return
+                unknown = [a for a in requested if a not in AGENT_IDS]
+                if unknown:
+                    self._send(400, {"error": "unknown_agent", "agent": unknown[0]})
+                    return
+            allowed_set = self._scope_agents()
+            if requested is not None:
+                bad = [a for a in requested if a not in allowed_set]
+                if bad:
+                    self._send(403, {"error": "agent_not_allowed", "agent": bad[0]})
+                    return
+                selected = set(requested) & allowed_set
+                agents = [a for a in AGENT_IDS if a in selected]
+            else:
+                agents = [a for a in AGENT_IDS if a in allowed_set]
+            try:
+                limit = int(body.get("limit", 20))
+            except (TypeError, ValueError):
+                limit = 20
+            scope = self._scope() or {}
+            redact = bool(body.get("redact")) or scope.get("level") != "full"
+            result = self.bridge.db.search_bodies(query, agents=agents, limit=limit)
+            if redact:
+                for hit in result.get("results", []):
+                    hit["snippets"] = [redact_text(s)[0] for s in hit.get("snippets", [])]
+                result["redacted"] = True
+            fresh = self.bridge.db.staleness()
+            result["databaseStale"] = bool(fresh.get("stale"))
+            result["staleHint"] = fresh.get("staleHint")
+            self.bridge._audit("search", query=query[:200], agents=agents,
+                               returned=result.get("returned"), redacted=redact)
+            self._send(200, result)
+            return
         if parsed.path == "/resolve":
             body = self._json_body() or {}
             try:
@@ -996,6 +1160,10 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 limit = DEFAULT_LIMIT
             agent = str(body.get("agent") or "dsh")
+            scope_agent = (self._scope() or {}).get("agent")
+            if scope_agent is not None and agent != scope_agent:
+                self._send(403, {"error": "agent_not_allowed", "agent": agent})
+                return
             if agent != "dsh":
                 if agent not in AGENT_IDS:
                     self._send(400, {"error": "unknown_agent", "agent": agent})
@@ -1005,7 +1173,7 @@ class Handler(BaseHTTPRequestHandler):
                                      "count": 0, "ambiguous": False, "agent": agent,
                                      "index": "disabled"})
                     return
-                if agent not in self.bridge.allowed_agents:
+                if agent not in self._scope_agents():
                     self._send(403, {"error": "agent_not_allowed", "agent": agent})
                     return
                 rows = [r.to_dict() for r in self.bridge.index.query(
@@ -1034,16 +1202,48 @@ class Handler(BaseHTTPRequestHandler):
             if error:
                 self._send(400, {"error": "bad_request", "message": error})
                 return
-            if self._auth_level() == "readonly":
+            if self._auth_level() != "full":
                 action_type = str((body or {}).get("action", {}).get("type", ""))
                 if action_type not in {"read", "query", "status"}:
                     self._send(403, {"error": "readonly_token", "action": action_type,
                                      "message": "read-only token cannot mutate sessions"})
                     return
+                scope_agent = (self._scope() or {}).get("agent")
+                if scope_agent is not None and str((body or {}).get("agent") or "dsh") != scope_agent:
+                    self._send(403, {"error": "agent_not_allowed",
+                                     "agent": str((body or {}).get("agent") or "dsh")})
+                    return
             code, ack = self.bridge.accept(body)
             self._send(code, ack)
             return
         self._send(404, {"error": "not_found"})
+
+
+def _bounded_exit(db: LocalDatabase | None, watcher: AgentLaunchWatcher | None,
+                  server: ThreadingHTTPServer, timeout: float) -> None:
+    """Best-effort shutdown: stop watcher, bounded final ingest, close server.
+
+    The total budget is ``timeout`` seconds (0 disables the final ingest).
+    A second signal (KeyboardInterrupt during cleanup) aborts the ingest and
+    is recorded as ``bridge_exit_ingest_failed``; the server still closes.
+    """
+    deadline = time.time() + timeout if timeout > 0 else None
+    try:
+        if watcher is not None:
+            watcher.stop()
+        if db is not None and deadline is not None:
+            remaining = max(0.0, deadline - time.time())
+            if remaining > 0:
+                try:
+                    db.ingest(reason="bridge-exit", force_body=False,
+                              lock_timeout=min(2.0, remaining),
+                              deadline=deadline,
+                              busy_wait=min(1.0, remaining))
+                except BaseException as error:  # includes a second Ctrl+C
+                    db._log({"at": utc_now(), "reason": "bridge_exit_ingest_failed",
+                             "error": f"{type(error).__name__}: {error}"})
+    finally:
+        server.server_close()
 
 
 def main() -> int:
@@ -1066,10 +1266,20 @@ def main() -> int:
                         help="seconds to keep watching after a lazy re-arm (default 30)")
     parser.add_argument("--cache-max-events", type=int, default=DEFAULT_CACHE_MAX_EVENTS,
                         help="never cache a body with more events than this")
+    parser.add_argument("--dsh-cache-max-events", type=int, default=DEFAULT_DSH_CACHE_MAX_EVENTS,
+                        help="max text events cached per DSH session for search (default 8000)")
+    parser.add_argument("--stale-after-hours", type=float, default=DEFAULT_STALE_AFTER / 3600.0,
+                        help="warn when the database is older than this (default 6h)")
+    parser.add_argument("--log-max-mb", type=float, default=DEFAULT_LOG_MAX_BYTES / (1024 * 1024),
+                        help="rotate append-only logs at this size (default 5 MB)")
     parser.add_argument("--no-launch-watch", action="store_true",
                         help="disable the agent-launch watcher (manual ingest only)")
+    parser.add_argument("--trae-cloud-import", action="store_true",
+                        help="sync Trae CN cloud sessions into <database>/trae/cloud before ingest")
     parser.add_argument("--ingest-now", action="store_true",
                         help="run one bulk ingest and exit (no HTTP server, no token needed)")
+    parser.add_argument("--exit-ingest-timeout", type=float, default=5.0,
+                        help="total seconds for the bounded final ingest on SIGINT/SIGTERM (0 disables)")
     args = parser.parse_args()
 
     token = os.environ.get("FUNCTION_BRIDGE_TOKEN")
@@ -1086,8 +1296,17 @@ def main() -> int:
     watcher: AgentLaunchWatcher | None = None
     if session_index is not None:
         db = LocalDatabase(args.database, session_index,
-                           cache_max_events=args.cache_max_events)
+                           cache_max_events=args.cache_max_events,
+                           dsh_cache_max_events=args.dsh_cache_max_events,
+                           stale_after=max(0.0, args.stale_after_hours) * 3600.0,
+                           log_max_bytes=int(max(0.0, args.log_max_mb) * 1024 * 1024))
         db.ensure_layout()
+        cloud_dir = db.root / "trae" / "cloud"
+        session_index.trae_cloud_dir = cloud_dir
+        cloud_enabled = args.trae_cloud_import or os.environ.get(
+            "FUNCTION_BRIDGE_TRAE_CLOUD", "").strip().lower() in {"1", "true", "yes"}
+        if cloud_enabled:
+            db.cloud_sync = lambda: sync_trae_cloud(cloud_dir)
         if not db.load_into_index() and session_index.path.is_file():
             # Lossless migration from the old single-file snapshot.
             session_index.load()
@@ -1106,12 +1325,27 @@ def main() -> int:
         print(f"local database: {db.root} (trigger: on-agent-launch, "
               f"access may update)")
 
+    agent_tokens: dict[str, str] = {}
+    raw_tokens = os.environ.get("FUNCTION_BRIDGE_AGENT_TOKENS", "")
+    for item in raw_tokens.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not value or name not in AGENT_IDS:
+            print(f"ignoring invalid FUNCTION_BRIDGE_AGENT_TOKENS entry: {item[:40]}",
+                  file=os.sys.stderr)
+            continue
+        agent_tokens[name] = value
+
     bridge = Bridge(
         args.root, args.dsh_home, token,
         session_index=session_index,
         allowed_agents=args.allow_agents,
         read_only_token=os.environ.get("FUNCTION_BRIDGE_READONLY_TOKEN"),
         local_db=db,
+        agent_tokens=agent_tokens or None,
     )
     Handler.bridge = bridge
     server = ThreadingHTTPServer((args.host, args.port), Handler)
@@ -1121,14 +1355,27 @@ def main() -> int:
         # HTTP activity re-arms it so a later agent launch is still detected.
         db._on_activity = watcher.ensure_running
     print(f"function-bridge listening on http://{args.host}:{args.port}")
+
+    def _handle_term(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_term)
+            except (ValueError, OSError):
+                pass
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        if watcher is not None:
-            watcher.stop()
-        server.server_close()
+        try:
+            _bounded_exit(db, watcher, server, max(0.0, float(args.exit_ingest_timeout)))
+        except KeyboardInterrupt:
+            pass
     return 0
 
 

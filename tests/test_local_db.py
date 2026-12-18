@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -69,7 +70,7 @@ class DatabaseTests(unittest.TestCase):
         manifest = json.loads((self.dbroot / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["agents"]["workbuddy"], 1)
         self.assertEqual(manifest["totalRecords"], 1)
-        self.assertEqual(manifest["bodyCachePolicy"], "ndjson-agents-only")
+        self.assertEqual(manifest["bodyCachePolicy"], "ndjson-and-dsh-text-events")
         self.assertEqual(len((self.dbroot / "ingest-log.jsonl").read_text(
             encoding="utf-8").strip().splitlines()), 1)
 
@@ -433,6 +434,160 @@ class DatabaseTests(unittest.TestCase):
         self.assertIsNotNone(self.db.read_cached("workbuddy", UUID))
         status, result = bridge.process(self._bridge_request(bridge))
         self.assertTrue(result["databaseHit"])
+
+
+class BoundedExitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.dbroot = self.home / "database"
+        self.index = SessionIndex(self.home / "bridge", self.home)
+        self.db = LocalDatabase(self.dbroot, self.index)
+        self.db.ensure_layout()
+        self._seed(UUID, "收尾")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _seed(self, sid, text="hi", n=3):
+        path = self.home / f".workbuddy/projects/proj/{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps({
+            "type": "message", "sessionId": sid, "cwd": "E:\\p",
+            "timestamp": 1700000000000 + i, "role": "user",
+            "content": [{"type": "text", "text": f"{text}-{i}"}],
+        }, ensure_ascii=False) for i in range(n)) + "\n", encoding="utf-8")
+        return path
+
+    def test_expired_deadline_still_refreshes_metadata_and_leaves_pending(self):
+        stats = self.db.ingest(reason="bridge-exit", deadline=time.time() - 1)
+        self.assertEqual(stats["bodyCached"], 0)
+        self.assertEqual(stats["phase"], "metadata-only")
+        self.assertEqual(self.db.pending_count(), 1)
+        meta = json.loads((self.dbroot / "workbuddy" / "meta.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(meta["count"], 1)
+        manifest = json.loads((self.dbroot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["lastExitIngestAt"])
+        self.assertIn("bridge-exit", (self.dbroot / "ingest-log.jsonl").read_text(
+            encoding="utf-8"))
+
+    def test_deadline_midway_caches_some_and_keeps_rest_pending(self):
+        for i in (2, 3, 4):
+            self._seed(f"{i}{i}{i}{i}{i}{i}{i}{i}-2222-2222-2222-222222222222", f"会话{i}")
+        original_collect = local_db.collect_events
+
+        class FakeTime:
+            def __init__(self):
+                self.t = 1000.0
+
+            def time(self):
+                return self.t
+
+            def sleep(self, seconds):
+                self.t += seconds
+
+        fake = FakeTime()
+
+        def slow_collect(record, *args, **kwargs):
+            fake.t += 1.0
+            return original_collect(record, *args, **kwargs)
+
+        with mock.patch.object(local_db, "time", fake), \
+                mock.patch.object(local_db, "collect_events", side_effect=slow_collect):
+            stats = self.db.ingest(reason="bridge-exit", deadline=1002.5)
+        self.assertEqual(stats["phase"], "partial")
+        self.assertEqual(stats["bodyCached"], 3)
+        self.assertEqual(self.db.pending_count(), 1)
+        self.assertTrue(self.db.needs_ingest())
+        # The metadata phase always wrote a complete manifest.
+        manifest = json.loads((self.dbroot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["totalRecords"], 4)
+
+    def test_busy_writer_is_waited_for_briefly_then_skipped(self):
+        self.db._writer_busy = True
+        started = time.time()
+        stats = self.db.ingest(reason="bridge-exit", busy_wait=0.15,
+                               deadline=time.time() + 2)
+        elapsed = time.time() - started
+        self.assertEqual(stats["skipped"], "ingest_in_progress")
+        self.assertLess(elapsed, 0.8)
+        self.assertGreaterEqual(elapsed, 0.1)
+        self.db._writer_busy = False
+
+    def test_last_exit_ingest_at_is_persisted_and_reloaded(self):
+        self.db.ingest(reason="bridge-exit", deadline=time.time() + 5)
+        fresh_index = SessionIndex(self.home / "bridge2", self.home)
+        fresh_db = LocalDatabase(self.dbroot, fresh_index)
+        self.assertTrue(fresh_db.load_into_index())
+        self.assertIsNotNone(fresh_db.status()["lastExitIngestAt"])
+        self.assertEqual(fresh_db.last_exit_ingest_at, self.db.last_exit_ingest_at)
+
+    def test_bounded_exit_runs_ingest_once_and_closes_server(self):
+        from function_bridge.server import _bounded_exit
+
+        class FakeServer:
+            closed = False
+
+            def server_close(self):
+                self.closed = True
+
+        server = FakeServer()
+        _bounded_exit(self.db, None, server, 5)
+        self.assertTrue(server.closed)
+        lines = [json.loads(line) for line in (self.dbroot / "ingest-log.jsonl").read_text(
+            encoding="utf-8").strip().splitlines()]
+        exits = [row for row in lines if row.get("reason") == "bridge-exit"]
+        self.assertEqual(len(exits), 1)
+        self.assertIn("phase", exits[0])
+        manifest = json.loads((self.dbroot / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["lastExitIngestAt"])
+
+    def test_bounded_exit_logs_failure_and_still_closes(self):
+        from function_bridge.server import _bounded_exit
+
+        class FakeServer:
+            closed = False
+
+            def server_close(self):
+                self.closed = True
+
+        def interrupted(**kwargs):
+            raise KeyboardInterrupt()
+
+        self.db.ingest = interrupted
+        server = FakeServer()
+        _bounded_exit(self.db, None, server, 5)
+        self.assertTrue(server.closed)
+        log = (self.dbroot / "ingest-log.jsonl").read_text(encoding="utf-8")
+        self.assertIn("bridge_exit_ingest_failed", log)
+
+    def test_bounded_exit_timeout_zero_disables_ingest(self):
+        from function_bridge.server import _bounded_exit
+
+        class FakeServer:
+            closed = False
+
+            def server_close(self):
+                self.closed = True
+
+        server = FakeServer()
+        _bounded_exit(self.db, None, server, 0)
+        self.assertTrue(server.closed)
+        self.assertFalse((self.dbroot / "ingest-log.jsonl").exists())
+
+    def test_bounded_exit_without_database_just_closes(self):
+        from function_bridge.server import _bounded_exit
+
+        class FakeServer:
+            closed = False
+
+            def server_close(self):
+                self.closed = True
+
+        server = FakeServer()
+        _bounded_exit(None, None, server, 5)
+        self.assertTrue(server.closed)
 
 
 class DatabaseEndpointTests(unittest.TestCase):

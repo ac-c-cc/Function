@@ -66,6 +66,14 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("health")
+    sub.add_parser("db-status")
+    sub.add_parser("ingest")
+    sub.add_parser("shutdown")
+    search = sub.add_parser("search")
+    search.add_argument("query")
+    search.add_argument("--agent", default=None)
+    search.add_argument("--limit", type=int, default=20)
+    search.add_argument("--redact", action="store_true")
     sub.add_parser("sessions")
     resolve = sub.add_parser("resolve")
     resolve.add_argument("query")
@@ -104,6 +112,26 @@ def main() -> int:
 
     if args.command == "health":
         result = call(args.base, args.token or "", "GET", "/health")
+        dbinfo = result.get("database") if isinstance(result, dict) else None
+        if isinstance(dbinfo, dict) and dbinfo.get("enabled") and dbinfo.get("stale"):
+            print(f"WARNING: database is stale — {dbinfo.get('staleHint')}", file=os.sys.stderr)
+    elif args.command == "db-status":
+        result = call(args.base, args.token, "GET", "/v2/database/status")
+        if isinstance(result, dict) and result.get("stale"):
+            print(f"WARNING: database is stale — {result.get('staleHint')}", file=os.sys.stderr)
+    elif args.command == "search":
+        body: dict[str, Any] = {"query": args.query, "limit": args.limit}
+        if args.agent:
+            body["agent"] = args.agent
+        if args.redact:
+            body["redact"] = True
+        result = call(args.base, args.token, "POST", "/v2/search", body)
+        if isinstance(result, dict) and result.get("databaseStale"):
+            print(f"WARNING: database is stale — {result.get('staleHint')}", file=os.sys.stderr)
+    elif args.command == "ingest":
+        result = call(args.base, args.token, "POST", "/v2/database/ingest", {})
+    elif args.command == "shutdown":
+        result = call(args.base, args.token, "POST", "/v2/shutdown", {})
     elif args.command == "sessions":
         result = call(args.base, args.token, "GET", "/sessions")
     elif args.command == "resolve":

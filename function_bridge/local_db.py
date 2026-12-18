@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -53,8 +54,14 @@ from .session_index import AGENT_IDS, SessionIndex, SessionPart, SessionRecord, 
 
 try:  # package import vs direct execution
     from .session_index import canonical_id  # noqa: F401
+    from .read_driver import ReadError as _DshReadError
+    from .read_driver import _decompress as _dsh_decompress
+    from .read_driver import extract_text as _dsh_extract_text
 except ImportError:  # pragma: no cover
     from session_index import canonical_id  # noqa: F401
+    from read_driver import ReadError as _DshReadError
+    from read_driver import _decompress as _dsh_decompress
+    from read_driver import extract_text as _dsh_extract_text
 
 
 VERSION = 2
@@ -63,6 +70,14 @@ DEFAULT_TICK = 5.0                # launch watcher poll interval
 DEFAULT_REARM_GRACE = 30.0        # keep watching this long after a lazy re-arm
 DEFAULT_CACHE_MAX_EVENTS = 2000   # beyond this, do not cache the body at all
 DEFAULT_CACHE_SCAN_CAP = 8 * 1024 * 1024
+# DSH logs are zstd multi-frame; cache only text-bearing events for full-text
+# search (reads stay on the v1 read_driver contract). 8000 text events covers
+# every locally observed session (max ~1300) with headroom.
+DEFAULT_DSH_CACHE_MAX_EVENTS = 8000
+DEFAULT_DSH_SCAN_CAP = 64 * 1024 * 1024
+DEFAULT_STALE_AFTER = 6 * 3600.0     # warn when the database is older than this
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_LOG_BACKUPS = 2
 
 # Process-name hints for "an agent has launched". Matching is case-insensitive
 # on the executable name without extension, and can be overridden with the
@@ -259,7 +274,7 @@ def normalise_event(agent: str, row: dict[str, Any], fidelity: str = "full") -> 
         "role": row.get("role") or row.get("type"),
         "at": row.get("timestamp") or row.get("message_summary_time"),
     }
-    if agent == "trae" or fidelity == "turn-summary":
+    if fidelity == "turn-summary":
         event["type"] = "summary"
         event["intent"] = row.get("intent")
         event["actions"] = row.get("actions") or []
@@ -345,6 +360,79 @@ def collect_events(record: SessionRecord, max_scan_bytes: int = DEFAULT_CACHE_SC
     return events, scanned, partial_last_line, truncated_by
 
 
+def rotate_log_if_needed(path: Path, max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+                         backups: int = DEFAULT_LOG_BACKUPS) -> bool:
+    """Size-based rotation for append-only JSONL logs (keep N backups)."""
+    try:
+        if max_bytes <= 0 or not path.is_file() or path.stat().st_size < max_bytes:
+            return False
+        for index in range(backups, 0, -1):
+            src = path.with_name(path.name + f".{index - 1}") if index > 1 else path
+            dst = path.with_name(path.name + f".{index}")
+            if src.exists():
+                os.replace(src, dst)
+        return True
+    except OSError:
+        return False
+
+
+def collect_dsh_events(record: SessionRecord,
+                       max_scan_bytes: int = DEFAULT_DSH_SCAN_CAP,
+                       max_events: int = DEFAULT_DSH_CACHE_MAX_EVENTS
+                       ) -> tuple[list[dict[str, Any]], int, bool, str | None]:
+    """Read a DSH zstd log and keep only text-bearing events (search cache).
+
+    DSH bodies stay on the v1 `read_driver` path for reads; this cache exists
+    so the full-text search index can cover DSH transcripts without re-decompressing
+    every log on every query. Only `{agent, seq, type, at, text}` is stored;
+    reasoning/tool payloads are intentionally not cached.
+    """
+    events: list[dict[str, Any]] = []
+    path_value = record.primary_location or (
+        record.parts[0].location if record.parts else "")
+    if not path_value:
+        return events, 0, False, "scanCap"
+    path = Path(path_value)
+    if not path.is_file():
+        return events, 0, False, "scanCap"
+    try:
+        text, compressed, decompressed, encoding = _dsh_decompress(path)
+    except (_DshReadError, OSError, ValueError):
+        return events, 0, False, "scanCap"
+    scanned = int(decompressed or 0)
+    partial = False
+    truncated: str | None = None
+    if max_scan_bytes and decompressed and decompressed > max_scan_bytes:
+        text = text[:max_scan_bytes]
+        truncated = "scanCap"
+    lines = text.splitlines()
+    last_index = len(lines) - 1
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            if idx == last_index:
+                partial = True
+            continue
+        if not isinstance(row, dict):
+            continue
+        event_text = _dsh_extract_text(row)
+        if not event_text:
+            continue
+        events.append({
+            "agent": "dsh",
+            "seq": row.get("seq"),
+            "type": row.get("type"),
+            "at": row.get("time"),
+            "text": event_text,
+        })
+        if len(events) > max_events:
+            break
+    return events, scanned, partial, truncated
+
+
 def _safe_name(canonical: str) -> str:
     """Ids are validated by the adapters, but never let a path escape the dir."""
     return "".join(ch for ch in canonical if ch.isalnum() or ch in "-_.")
@@ -355,11 +443,19 @@ class LocalDatabase:
 
     def __init__(self, root: Path, index: SessionIndex, *,
                  cache_max_events: int = DEFAULT_CACHE_MAX_EVENTS,
-                 cache_scan_cap: int = DEFAULT_CACHE_SCAN_CAP) -> None:
+                 cache_scan_cap: int = DEFAULT_CACHE_SCAN_CAP,
+                 dsh_cache_max_events: int = DEFAULT_DSH_CACHE_MAX_EVENTS,
+                 dsh_scan_cap: int = DEFAULT_DSH_SCAN_CAP,
+                 stale_after: float = DEFAULT_STALE_AFTER,
+                 log_max_bytes: int = DEFAULT_LOG_MAX_BYTES) -> None:
         self.root = Path(root)
         self.index = index
         self.cache_max_events = max(1, cache_max_events)
         self.cache_scan_cap = max(0, cache_scan_cap)
+        self.dsh_cache_max_events = max(1, dsh_cache_max_events)
+        self.dsh_scan_cap = max(0, dsh_scan_cap)
+        self.stale_after = max(0.0, float(stale_after))
+        self.log_max_bytes = max(0, int(log_max_bytes))
         self.manifest_path = self.root / "manifest.json"
         self.log_path = self.root / "ingest-log.jsonl"
         self.watch_log_path = self.root / "watch-log.jsonl"
@@ -376,6 +472,9 @@ class LocalDatabase:
         self.launch_watch = "disabled"      # disabled | running | stopped | stopped-no-agents
         self.last_exit_ingest_at: str | None = None
         self._on_activity: Callable[[], None] | None = None
+        # Optional pre-refresh hook that syncs bridge-owned Trae cloud
+        # snapshots; enabled by the server when --trae-cloud-import is set.
+        self.cloud_sync: Callable[[], dict[str, Any]] | None = None
 
     # ---- layout -------------------------------------------------------------
 
@@ -458,6 +557,9 @@ class LocalDatabase:
                 except ValueError:
                     pass
             self.ingest_count = int(doc.get("ingestCount", 0) or 0)
+            exit_stamp = doc.get("lastExitIngestAt")
+            if isinstance(exit_stamp, str):
+                self.last_exit_ingest_at = exit_stamp
             self._dirty = not bool(doc.get("lastIngestAt"))
         self._load_skips()
         return loaded
@@ -634,24 +736,58 @@ class LocalDatabase:
     def ingest(self, *, reason: str = "agent-launch",
                agents: Iterable[str] | None = None,
                force_body: bool = False,
-               detected: Iterable[str] | None = None) -> dict[str, Any]:
+               detected: Iterable[str] | None = None,
+               lock_timeout: float = 10.0,
+               deadline: float | None = None,
+               busy_wait: float = 0.0) -> dict[str, Any]:
         """Bulk writer: refresh the index and re-cache classified bodies.
 
         Triggered on an agent launch, ``--ingest-now`` or an explicit
         ``POST /v2/database/ingest``. Never called from a read path (reads use
         ``update_on_access`` instead).
+
+        ``deadline`` (epoch seconds) bounds the body-cache phase for the
+        bounded bridge-exit ingest: metadata refresh/meta.json still run, and
+        anything not reached is left in ``pending``. ``busy_wait`` lets the
+        exit path wait briefly for an in-flight writer instead of stealing it.
         """
         signals = sorted(set(detected or []))
+        if self._writer_busy and busy_wait > 0:
+            wait_until = time.time() + busy_wait
+            if deadline is not None:
+                wait_until = min(wait_until, deadline)
+            while self._writer_busy and time.time() < wait_until:
+                time.sleep(0.05)
         with self._lock:
             if self._writer_busy:
                 return {"skipped": "ingest_in_progress"}
             self._writer_busy = True
         try:
+            cloud_stats: dict[str, Any] | None = None
+            # A bounded (exit) ingest must not block on network: it reuses
+            # whatever cloud snapshots already exist on disk.
+            if self.cloud_sync is not None and deadline is None:
+                try:
+                    cloud_stats = self.cloud_sync()
+                except Exception as error:  # cloud is best-effort; local ingest continues
+                    cloud_stats = {
+                        "ok": False,
+                        "error": f"{type(error).__name__}: {error}",
+                        "errorKind": str(getattr(error, "code", "") or type(error).__name__),
+                        "at": utc_now(),
+                    }
+            timeout = min(10.0, max(0.0, lock_timeout))
+            if deadline is not None:
+                # Phase A (metadata refresh) is still attempted even when the
+                # budget is exhausted: _database_write_lock(timeout=0) tries
+                # once, and _ingest_locked then skips the body loop.
+                timeout = min(timeout, max(0.0, deadline - time.time()))
             try:
-                with _database_write_lock(self.root):
+                with _database_write_lock(self.root, timeout=timeout):
                     return self._ingest_locked(reason=reason, agents=agents,
                                                force_body=force_body,
-                                               signals=signals)
+                                               signals=signals, cloud=cloud_stats,
+                                               deadline=deadline)
             except TimeoutError:
                 return {"skipped": "write_locked"}
         finally:
@@ -659,7 +795,9 @@ class LocalDatabase:
                 self._writer_busy = False
 
     def _ingest_locked(self, *, reason: str, agents: Iterable[str] | None,
-                       force_body: bool, signals: list[str]) -> dict[str, Any]:
+                       force_body: bool, signals: list[str],
+                       cloud: dict[str, Any] | None = None,
+                       deadline: float | None = None) -> dict[str, Any]:
         started = time.time()
         wanted = tuple(agents or AGENT_IDS)
         self._ensure_skips_loaded()
@@ -668,14 +806,26 @@ class LocalDatabase:
         cached = 0
         skipped = 0
         still_pending: set[tuple[str, str]] = set()
-        for rec in self.index.records_snapshot():
-            if rec.agent not in wanted or rec.agent == "dsh":
-                continue
+        timed_out = False
+        candidates = [
+            rec for rec in self.index.records_snapshot()
+            if rec.agent in wanted
             # Cache by fidelity, NOT body_available: a turn-summary agent
             # (TRAE) has no raw messages but its normalised summary events
             # are exactly what a read should return from the database.
-            if rec.fidelity in {"none", "metadata"}:
-                continue
+            # DSH is included for the text-only search cache (see collector).
+            and rec.fidelity not in {"none", "metadata"}
+        ]
+        for position, rec in enumerate(candidates):
+            if deadline is not None and time.time() >= deadline:
+                timed_out = True
+                # Leave everything not reached in pending for the next ingest.
+                for rest in candidates[position:]:
+                    rest_path = self.session_path(rest.agent, rest.canonical_id)
+                    if (force_body or not rest_path.is_file()
+                            or self._cache_stale(rest, rest_path)):
+                        still_pending.add((rest.agent, rest.canonical_id))
+                break
             key = (rec.agent, rec.canonical_id)
             path = self.session_path(rec.agent, rec.canonical_id)
             if path.is_file() and not force_body and not self._cache_stale(rec, path):
@@ -688,19 +838,25 @@ class LocalDatabase:
                 skipped += 1
                 still_pending.add(key)
                 continue
-            events, scanned, partial, truncated = collect_events(rec, self.cache_scan_cap)
-            if len(events) > self.cache_max_events or truncated == "scanCap" or partial:
+            limit = (self.dsh_cache_max_events if rec.agent == "dsh"
+                     else self.cache_max_events)
+            if rec.agent == "dsh":
+                events, scanned, partial, truncated = collect_dsh_events(
+                    rec, self.dsh_scan_cap, limit)
+            else:
+                events, scanned, partial, truncated = collect_events(rec, self.cache_scan_cap)
+            if len(events) > limit or truncated == "scanCap" or partial:
                 # Never cache a partial body: a cache hit must not silently
                 # look like a complete answer. The live read fallback still
                 # serves the full (bounded) source.
                 skipped += 1
                 still_pending.add(key)
-                reason_code = ("events" if len(events) > self.cache_max_events
+                reason_code = ("events" if len(events) > limit
                                else "scanCap" if truncated == "scanCap" else "partial")
                 self._set_skip(rec, reason_code, len(events), scanned)
                 continue
             self._clear_skip(rec.agent, rec.canonical_id)
-            _atomic_json(path, {
+            cache_doc: dict[str, Any] = {
                 "agent": rec.agent,
                 "canonicalSessionId": rec.canonical_id,
                 "fidelity": rec.fidelity,
@@ -710,35 +866,51 @@ class LocalDatabase:
                 "partialLastLine": partial,
                 "truncatedBy": truncated,
                 "events": events,
-            })
+            }
+            if rec.agent == "dsh":
+                cache_doc["kind"] = "dsh-text-events"
+                cache_doc["cacheNote"] = "text-bearing events only (search cache); reads stay on read_driver"
+            _atomic_json(path, cache_doc)
             cached += 1
         now = time.time()
+        phase = "complete"
+        if timed_out:
+            phase = "metadata-only" if cached == 0 and skipped == 0 else "partial"
         self.last_ingest_at = now
         self.ingest_count += 1
+        if reason == "bridge-exit":
+            self.last_exit_ingest_at = utc_now()
         manifest = {
             "version": VERSION,
             "database": str(self.root),
             "classification": "by-agent-directory",
             "agents": counts,
             "totalRecords": sum(counts.values()),
-            "bodyCachePolicy": "ndjson-agents-only",
+            "bodyCachePolicy": "ndjson-and-dsh-text-events",
             "cacheMaxEvents": self.cache_max_events,
+            "dshCacheMaxEvents": self.dsh_cache_max_events,
+            "staleAfterSec": self.stale_after,
             "trigger": dict(self.trigger_config),
             "lastIngestAt": utc_now(),
+            "lastExitIngestAt": self.last_exit_ingest_at,
             "ingestCount": self.ingest_count,
             "lastStats": {**stats, "bodyCached": cached, "bodySkipped": skipped,
-                          "reason": reason, "detected": signals},
+                          "reason": reason, "detected": signals, "phase": phase},
             "tombstones": [
                 {"agent": a, "canonicalId": c}
                 for a, c in sorted(self.index.tombstones_snapshot())
             ],
         }
+        if cloud is not None:
+            manifest["lastStats"]["cloud"] = cloud
+            manifest["lastCloudSync"] = {**cloud, "at": utc_now()}
         _atomic_json(self.manifest_path, manifest)
         with self.log_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({
                 "at": utc_now(), "reason": reason, "durationMs": round((now - started) * 1000, 1),
                 "refresh": stats, "bodyCached": cached, "bodySkipped": skipped,
-                "agents": counts, "detected": signals,
+                "agents": counts, "detected": signals, "phase": phase,
+                **({"cloud": cloud} if cloud is not None else {}),
             }, ensure_ascii=False) + "\n")
         with self._lock:
             # Bodies skipped again stay pending (status.pending reflects that
@@ -746,8 +918,12 @@ class LocalDatabase:
             # this ingest are preserved.
             self._pending = {k for k in self._pending if k[0] not in wanted} | still_pending
             self._dirty = False
-        return {**stats, "bodyCached": cached, "bodySkipped": skipped,
-                "agents": counts, "reason": reason, "detected": signals}
+        result = {**stats, "bodyCached": cached, "bodySkipped": skipped,
+                  "agents": counts, "reason": reason, "detected": signals,
+                  "phase": phase}
+        if cloud is not None:
+            result["cloud"] = cloud
+        return result
 
     def _cache_stale(self, rec: SessionRecord, path: Path) -> bool:
         try:
@@ -758,6 +934,7 @@ class LocalDatabase:
 
     def _log(self, row: dict[str, Any]) -> None:
         try:
+            rotate_log_if_needed(self.log_path, self.log_max_bytes)
             with self.log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
@@ -766,6 +943,7 @@ class LocalDatabase:
     def _log_watch(self, row: dict[str, Any]) -> None:
         """Watcher lifecycle events go to their own log, not ingest-log."""
         try:
+            rotate_log_if_needed(self.watch_log_path, self.log_max_bytes)
             with self.watch_log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
@@ -882,8 +1060,142 @@ class LocalDatabase:
 
     # ---- observability ------------------------------------------------------
 
+    def _last_ingest_epoch(self) -> float:
+        """Last ingest time (in-memory, falling back to manifest.json)."""
+        if self.last_ingest_at:
+            return self.last_ingest_at
+        try:
+            doc = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            stamp = doc.get("lastIngestAt") if isinstance(doc, dict) else None
+            if isinstance(stamp, str):
+                return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        except (OSError, ValueError):
+            pass
+        return 0.0
+
+    def staleness(self) -> dict[str, Any]:
+        """Freshness of the database; drives the on-demand "stale" hint."""
+        now = time.time()
+        last_epoch = self._last_ingest_epoch()
+        age = round(max(0.0, now - last_epoch), 1) if last_epoch else None
+        stale = True if age is None else age > self.stale_after
+        if age is None:
+            hint = "no ingest recorded yet; run --ingest-now (on-demand)"
+        elif stale:
+            hint = (f"database is {age / 3600:.1f}h old (limit "
+                    f"{self.stale_after / 3600:.1f}h); refresh on demand with --ingest-now")
+        else:
+            hint = "fresh"
+        last_iso = (datetime.fromtimestamp(last_epoch, timezone.utc
+                                           ).isoformat().replace("+00:00", "Z")
+                    if last_epoch else None)
+        return {
+            "stale": stale,
+            "lastIngestAt": last_iso,
+            "lastIngestAgeSec": age,
+            "staleAfterSec": self.stale_after,
+            "staleHint": hint,
+        }
+
+    def search_bodies(self, query: str, *, agents: Iterable[str] | None = None,
+                      limit: int = 20) -> dict[str, Any]:
+        """Full-text search over cached session bodies (messages and summaries).
+
+        Only sessions whose bodies are cached are searched (DSH text events,
+        NDJSON agents, Trae cloud/summary snapshots). Metadata-only or
+        uncached sessions are counted in ``sessionsWithoutBody`` rather than
+        silently returning wrong results.
+        """
+        q = (query or "").strip()
+        terms = [t for t in q.lower().split() if t]
+        wanted = [a for a in (agents if agents is not None else AGENT_IDS) if a in AGENT_IDS]
+        cap = max(1, min(int(limit or 20), 100))
+        meta: dict[tuple[str, str], SessionRecord] = {}
+        if self.index is not None:
+            meta = {(r.agent, r.canonical_id): r for r in self.index.records_snapshot()}
+        results: list[dict[str, Any]] = []
+        scanned = 0
+        without_body = 0
+        if terms:
+            for agent in wanted:
+                directory = self.agent_dir(agent) / "sessions"
+                if not directory.is_dir():
+                    continue
+                for path in sorted(directory.glob("*.json")):
+                    try:
+                        doc = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(doc, dict):
+                        continue
+                    events = doc.get("events")
+                    if not isinstance(events, list) or not events:
+                        without_body += 1
+                        continue
+                    scanned += 1
+                    session_id = str(doc.get("canonicalSessionId") or path.stem)
+                    rec = meta.get((agent, session_id))
+                    title = (rec.title if rec is not None else None) or ""
+                    workspace = (rec.workspace if rec is not None else None) or ""
+                    chunks: list[str] = []
+                    for event in events:
+                        if not isinstance(event, dict):
+                            continue
+                        text = event.get("text")
+                        if isinstance(text, str) and text:
+                            chunks.append(text)
+                        for key in ("intent", "outcome"):
+                            value = event.get(key)
+                            if isinstance(value, str) and value:
+                                chunks.append(value)
+                        for key in ("actions", "learnings"):
+                            value = event.get(key)
+                            if isinstance(value, list):
+                                chunks.extend(str(item) for item in value if isinstance(item, str))
+                    body = "\n".join(chunks)
+                    low = body.lower()
+                    low_meta = (title + "\n" + workspace).lower()
+                    counts = {term: low.count(term) for term in terms}
+                    title_hits = {term: low_meta.count(term) for term in terms}
+                    if not all(counts[t] > 0 or title_hits[t] > 0 for t in terms):
+                        continue
+                    snippets: list[str] = []
+                    for term in terms:
+                        pos = low.find(term)
+                        if pos < 0:
+                            continue
+                        start = max(0, pos - 70)
+                        end = min(len(body), pos + len(term) + 70)
+                        snippet = re.sub(r"\s+", " ", body[start:end]).strip()
+                        if snippet:
+                            snippets.append(snippet)
+                    score = sum(counts.values()) + 10 * sum(title_hits.values())
+                    results.append({
+                        "agent": agent,
+                        "sessionId": session_id,
+                        "canonicalSessionId": session_id,
+                        "title": title or None,
+                        "workspace": workspace or None,
+                        "fidelity": doc.get("fidelity"),
+                        "cachedAt": doc.get("cachedAt"),
+                        "score": score,
+                        "matches": {t: counts[t] + title_hits[t] for t in terms},
+                        "snippets": snippets[:4],
+                    })
+        results.sort(key=lambda row: (-row["score"], row["agent"], row["sessionId"]))
+        return {
+            "query": q,
+            "terms": terms,
+            "agents": wanted,
+            "scannedSessions": scanned,
+            "sessionsWithoutBody": without_body,
+            "returned": min(len(results), cap),
+            "results": results[:cap],
+        }
+
     def status(self) -> dict[str, Any]:
-        counts = {}
+        counts: dict[str, int] = {}
+        cached: dict[str, int] = {}
         for agent in AGENT_IDS:
             path = self.meta_path(agent)
             try:
@@ -891,24 +1203,56 @@ class LocalDatabase:
                 counts[agent] = int(doc.get("count", 0))
             except (OSError, ValueError):
                 counts[agent] = 0
-        body_files = sum(1 for a in AGENT_IDS
-                         for _ in (self.agent_dir(a) / "sessions").glob("*.json"))
+            sessions_dir = self.agent_dir(agent) / "sessions"
+            cached[agent] = (sum(1 for _ in sessions_dir.glob("*.json"))
+                             if sessions_dir.is_dir() else 0)
+        body_files = sum(cached.values())
+        now = time.time()
+        last_epoch = self._last_ingest_epoch()
+        last_iso = (datetime.fromtimestamp(last_epoch, timezone.utc
+                                           ).isoformat().replace("+00:00", "Z")
+                    if last_epoch else None)
+        age = round(max(0.0, now - last_epoch), 1) if last_epoch else None
+        stale = True if age is None else age > self.stale_after
+        if age is None:
+            stale_hint = "no ingest recorded yet; run --ingest-now (on-demand)"
+        elif stale:
+            stale_hint = (f"database is {age / 3600:.1f}h old (limit "
+                          f"{self.stale_after / 3600:.1f}h); refresh on demand with --ingest-now")
+        else:
+            stale_hint = "fresh"
+        manifest: dict[str, Any] = {}
+        try:
+            loaded = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            pass
         return {
             "root": str(self.root),
             "version": VERSION,
             "classification": "by-agent-directory",
             "agents": counts,
+            "agentsDetail": {a: {"records": counts.get(a, 0), "cachedBodies": cached.get(a, 0)}
+                             for a in AGENT_IDS},
             "totalRecords": sum(counts.values()),
             "bodyCacheFiles": body_files,
             "pending": self.pending_count(),
             "skipMarkers": len(self._skips),
-            "lastIngestAt": datetime.fromtimestamp(self.last_ingest_at, timezone.utc
-                                                   ).isoformat().replace("+00:00", "Z")
-                           if self.last_ingest_at else None,
+            "lastIngestAt": last_iso,
+            "lastIngestAgeSec": age,
+            "stale": stale,
+            "staleAfterSec": self.stale_after,
+            "staleHint": stale_hint,
             "ingestCount": self.ingest_count,
             "trigger": dict(self.trigger_config),
             "launchWatch": self.launch_watch,
             "lastExitIngestAt": self.last_exit_ingest_at,
+            "lastCloudSync": manifest.get("lastCloudSync"),
+            "logBytes": {
+                "ingest": self.log_path.stat().st_size if self.log_path.is_file() else 0,
+                "watch": self.watch_log_path.stat().st_size if self.watch_log_path.is_file() else 0,
+            },
         }
 
 
@@ -1070,7 +1414,9 @@ class AgentLaunchWatcher:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.tick + 1)
+            # The watcher thread is a daemon sleeping on _stop.wait(tick); no
+            # need to wait a whole tick during a bounded exit.
+            self._thread.join(timeout=0.2)
 
 
 def default_database_root() -> Path:
@@ -1083,5 +1429,7 @@ __all__ = [
     "agent_pids", "agent_root_stamps", "process_snapshot",
     "default_database_root", "AGENT_PROCESS_HINTS", "AGENT_ROOT_HINTS",
     "DEFAULT_MIN_INTERVAL", "DEFAULT_TICK", "DEFAULT_REARM_GRACE",
-    "DEFAULT_CACHE_MAX_EVENTS",
+    "DEFAULT_CACHE_MAX_EVENTS", "DEFAULT_DSH_CACHE_MAX_EVENTS",
+    "DEFAULT_DSH_SCAN_CAP", "DEFAULT_STALE_AFTER", "DEFAULT_LOG_MAX_BYTES",
+    "rotate_log_if_needed", "collect_dsh_events",
 ]

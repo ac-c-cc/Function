@@ -21,11 +21,12 @@ E:/function/bridge/database/
   dsh/                       ← 每个 agent 一个目录（分类）
     meta.json                该 agent 的会话元数据清单
     skips.json               跳过标记（指纹未变的不可缓存正文不再重扫）
-    sessions/                正文缓存（DSH 按策略为空）
+    sessions/                正文缓存（DSH 为 kind=dsh-text-events 的检索文本缓存）
   workbuddy/  meta.json + sessions/<canonicalId>.json
   codebuddy/  meta.json + sessions/<canonicalId>.json
   trae/       meta.json + sessions/<canonicalId>.json
-  orca/       meta.json + sessions/<canonicalId>.json
+    cloud/    云端会话快照：index.json + <sessionId>.jsonl（bridge 自有，非 agent 存储）
+  orca/       meta.json（来自 Orca agent-session-domain.db，只读、metadata-only）
 ```
 
 会话身份仍是 `(agent, canonicalId)`；缓存文件名就是 canonical id，标题永不作键。`meta.json` 内容是 `SessionRecord.to_dict()` 的数组，与 `/v2/sessions` 返回的字段完全一致，所以「库里是什么」和「接口给什么」不会有第二套格式。
@@ -82,6 +83,36 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 - **懒唤醒 + 观察窗口**：停止后任意 HTTP 访问会经 `note_activity()` → `ensure_running()` 重新拉起 watcher（`launch_watch_rearmed`）。唤醒后保留 `rearm_grace`（默认 30 秒）观察窗口，窗口内即使无 agent 也不立即停止——否则「刚唤醒、agent 随后启动」会被漏掉。窗口内检测到 launch 即回到正常生命周期；窗口到期仍无 agent 则再次自行结束。
 - 停止/唤醒/收尾都在 `ingest-log.jsonl` 留痕：`launch_watch_stopped`、`launch_watch_rearmed`、`agent-exit`；`status()` 另给 `launchWatch` 与 `lastExitIngestAt`。
 
+### 5. bridge 退出收尾（有界）
+
+bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次**有界**收尾入库，总耗时有硬上限，任何失败都不阻塞退出：
+
+| 项 | 规定 |
+|---|---|
+| 总预算 | `--exit-ingest-timeout`，默认 5 秒；`0` 关闭收尾 |
+| 阶段 A（必做） | `index.refresh()` → 写各 `meta.json` + `manifest.json` + `ingest-log.jsonl`，不扫正文 |
+| 阶段 B（有预算才做） | 逐条检查截止时间补缓存正文（`force_body=False`、尊重 `skips.json`）；超时后剩余会话留在 `pending` |
+| 拿锁 | `timeout=min(2.0, 剩余时间)`；超时返回 `{"skipped": "write_locked"}` |
+| 与 watcher 冲突 | `_writer_busy` 时最多等 1 秒（不抢写），仍忙则跳过 |
+| 记录 | `ingest-log.jsonl` 追加 `reason=bridge-exit`（`durationMs`、`bodyCached`、`phase=complete|partial|metadata-only`）；`manifest.json` 持久化 `lastExitIngestAt`（重启后 `load_into_index` 读回） |
+| 顺序 | `watcher.stop()`（join 收紧到 0.2s）→ 有界收尾入库 → `server_close()` |
+| 失败/第二次信号 | 记 `bridge_exit_ingest_failed`，进程退出码仍为 0 |
+
+边界：
+
+- **Windows 硬杀不生效**：`Stop-Process` / `TerminateProcess` 不会执行任何清理；只有控制台 Ctrl+C 或可送达的信号走这条路径。
+- 预算耗尽时库停在「元数据已刷新、正文未补全」，不承诺「退出即完整」；队列 drain 在退出时不做（没有在线 agent 可投递）。
+- 最坏多等 5 秒；默认实际通常几百毫秒，可用 `--exit-ingest-timeout 0` 完全关闭。
+
+### 6. Trae 云端会话导入
+
+本地 Trae 只有 `~/.trae-cn/memory/.../session_memory_*.jsonl`（turn-summary）。启用 `--trae-cloud-import`（或 `FUNCTION_BRIDGE_TRAE_CLOUD=1`）后，入库前会先用本机 Trae CN 客户端的登录态（`storage.json` 里的 `iCubeAuthInfo://icube.cloudide`，本地解密）调用 Trae 云端 `chat_sessions` API，把完整会话消息归一化写入 bridge 自有的 `<database>/trae/cloud/<sessionId>.jsonl` + `index.json`：
+
+- `SessionIndex` 的 trae adapter 同时枚举本地摘要与云端快照；同一 id 时云端 `fidelity=full` 覆盖本地 `turn-summary`。
+- 快照文件是普通 NDJSON part，指纹/正文缓存/跳过标记沿用既有逻辑；云端会话被删除时快照会被清理并进入 tombstone。
+- 增量：`updated_at` 未变且快照存在时不重复拉取消息；同步失败只记 `cloud.error`，不影响本地入库。
+- 该导入只读 Trae 本机凭据、只写 bridge 数据库目录，不写任何 agent 自己的存储。
+
 ## 端点与命令
 
 | 入口 | 行为 |
@@ -91,12 +122,12 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 | `--ingest-now` | 一次入库后退出；不启 HTTP 服务、不需要 token |
 | `--no-launch-watch` | 关掉启动监听，只留访问更新与手动入库 |
 
-新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--launch-rearm-grace`（默认 30）、`--cache-max-events`（默认 2000）；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
+新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--launch-rearm-grace`（默认 30）、`--cache-max-events`（默认 2000）、`--exit-ingest-timeout`（默认 5，0 关闭）、`--trae-cloud-import`；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`、`FUNCTION_BRIDGE_TRAE_CLOUD`、`FUNCTION_BRIDGE_TRAE_STORAGE`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
 
 ## 边界
 
-- **DSH 正文不缓存**：zstd 多帧日志属于 v1 `read_driver`，把它当 NDJSON 缓存会静默损坏事件。DSH 仍有分类 `meta.json`，并完整参与 `/v2/sessions`。
-- **Orca 0 条**：adapter 仍属 P2 未实现，目录保留为空分类。
+- **DSH 读仍走 `read_driver`**：v1 读契约不变；2026-12-18 起只为**全文检索**缓存 DSH 的文本事件（`kind=dsh-text-events`，默认每会话最多 8000 条文本事件、解压上限 64MB；超过/残缺不缓存，走 `skips.json`）。缓存不被用作 read 响应。
+- **Orca 现在为 metadata-only**：`enumerate_orca` 只读 `%APPDATA%/Orca/agent-session-domain.db` 的 `agent_session_records`，有标题/workspace/时间；消息正文由 provider（Claude/CodeBuddy）持有、未暴露，故 fidelity=metadata、bodyAvailable=false。
 - **当前会话未缓存**：`24d103c2-...`（1961 events、触发 8MB scanCap）因超限被跳过，访问时回退源、标 pending。
 - 数据库可能滞后于事实源一个启动周期，这是「只在 agent 启动时更新」的预期代价；访问 miss 会立即补上该会话，不会读到空结果。
 
@@ -114,3 +145,20 @@ v1 零改动的约束仍然成立：`GET /sessions`、缺省 `agent=dsh` 的 `/r
 - 只读 token 调 `/v2/database/ingest` → 403 `readonly_token`；v1 `/sessions` 仍返回 23 个 DSH 会话。
 - **启停闭环**（用 `FUNCTION_BRIDGE_AGENT_PROCESSES` 把一个短命进程映射成某个 agent 来模拟）：`agent-exit` 收尾入库 → `launch_watch_stopped` → HTTP 访问 `launch_watch_rearmed` → 新 PID 触发 `agent-launch` → 再次 `agent-exit` → `launch_watch_stopped`；入库记录在 `ingest-log.jsonl`，watcher 生命周期记录在 `watch-log.jsonl`；`/v2/database/status` 的 `trigger.exitPolicy=final-ingest-then-stop`。验证后临时 bridge 已关闭，未设常驻。
 - 单测 91/91（v1 56 + session_index 13 + server 3 + local_db 19）。
+
+## 本机实测（2026-12-18）
+
+- **Trae 云端导入**：`--ingest-now --trae-cloud-import` 拉取 20 个云端会话、3504 条事件，写入 `trae/cloud/` 快照并缓存正文；`trae` 分类由 8 → 28，总记录 69 → 89。目标会话 `6b2409d3a94b1fdacd277925`（查询进程退出相关说明）`fidelity=full`、30 条消息、85 条 events，方案正文可从库直接读出。
+- **有界退出**：新增 `--exit-ingest-timeout`（默认 5s）、`deadline` 感知的 `ingest`、`lastExitIngestAt` 持久化、`watcher.stop()` join 0.2s；`SIGINT`/`SIGTERM` 走 `watcher.stop() → 有界入库 → server_close()`。
+- 单测 111/111（新增 trae_cloud 5 项 + 有界退出 8 项）。
+
+## 2026-12-18 增强（按需刷新 / 检索 / 观测 / 权限）
+
+- **DSH 文本缓存 + 全文检索**：`POST /v2/search`（`{"query":"...","agent":["dsh"],"limit":20,"redact":true}`）与 `client search`；只搜已缓存正文（NDJSON 正文、Trae 摘要/云端正文、DSH 文本事件），未缓存数量在 `sessionsWithoutBody`；DSH 缓存新增 `--dsh-cache-max-events`（默认 8000）与 64MB 解压上限。
+- **过期提示（不引入后台轮询）**：`staleness()` / `status()` 增加 `lastIngestAgeSec`、`stale`、`staleAfterSec`（`--stale-after-hours`，默认 6h）、`staleHint`；`/health` 带 `database.stale`；`/v2/search` 与 cross-agent read 带 `databaseStale`/`staleHint`；`client health`/`client db-status` 向 stderr 打 WARNING。过期时按需执行 `ingest-now.cmd`（`--ingest-now`，1–2 秒、无服务、无 token）或 `client ingest`。
+- **优雅退出**：`POST /v2/shutdown`（full token）+ `client shutdown` / `stop-bridge.cmd`：返回 202 后触发 `server.shutdown()`，走有界退出入库（实测 `lastExitIngestAt` 写入、`reason=bridge-exit`）；只读/agent token 被 403 拒绝。**不安装任何常驻服务**（见 [on-demand-ops.md](on-demand-ops.md)）。
+- **Orca adapter**：`enumerate_orca` 只读 SQLite（`mode=ro`），环境变量 `FUNCTION_BRIDGE_ORCA_DB` 可覆盖；仅当传入 home 等于真实用户 home 时才回退到进程 `APPDATA`（测试用临时 home 不会读到本机库）。
+- **日志轮转**：`ingest-log.jsonl` / `watch-log.jsonl` / `audit.jsonl` 超过 `--log-max-mb`（默认 5MB）时自动轮转为 `.1` / `.2`（保留 2 份）。
+- **Trae 云端错误分类**：`CloudError.code` 取值 `token_missing | token_expired | network | http_error | api_error | bad_response`；`sync_trae_cloud` 返回 `ok`/`tokenExpired`、单个 session 错误带 `code`，遇到 token 过期提前停止；`LocalDatabase.ingest` 将失败写入 `manifest.json` 的 `lastCloudSync`（含 `errorKind`/`at`），`/v2/database/status` 可见；本地入库不会因云端失败而中断。
+- **per-agent token + 脱敏**：`FUNCTION_BRIDGE_AGENT_TOKENS` 每 agent 一把只读 token；非 full token 的 read/search 默认脱敏。详见 [cross-agent-access.md](cross-agent-access.md#鉴权) 与 README「鉴权与脱敏」。
+- **实测（2026-12-18 临时库 + 临时端口 8796–8799，验证后已关闭并清理）**：全量入库 `scanned 82 / bodyCached 46`（dsh 23、workbuddy 13、trae 9、codebuddy 1；orca 12 条 metadata）；DSH 搜索命中 `19006a93`（dsh-model 相关 1408 分）；trae-token 只能搜 trae、读 dsh 返回 403；只读 token 搜索默认 redacted；`/v2/shutdown` 后有界退出把 `lastExitIngestAt` 写入 manifest；单测 126/126。
