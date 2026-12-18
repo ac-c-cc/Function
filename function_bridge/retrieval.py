@@ -8,6 +8,9 @@ Design follows the retrieval lessons from ``dsh-recall-rebuild``:
   title/workspace, char n-gram overlap) fused with Reciprocal Rank Fusion.
 - Mild length normalisation and 30-day half-life time decay.
 
+Channels add evidence; a document needs at least one matched Latin word or
+CJK bigram token before character-coverage channels may rank it.
+
 The legacy whitespace ``terms`` / ``matches`` / ``score`` fields stay
 untouched in ``LocalDatabase.search_bodies``; the new ranking is additive.
 """
@@ -191,6 +194,14 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
         meta_hits = {token: _count_token(token, meta_low) for token in tokens}
         total_hits = {token: body_hits[token] + meta_hits[token] for token in tokens}
         matched = [token for token in tokens if total_hits[token] > 0]
+        # A channel may rank only documents with at least one actual query
+        # token (Latin word or CJK bigram). Character-coverage channels are
+        # supporting evidence, never sufficient on their own: otherwise any
+        # document sharing a few common CJK characters becomes a "hit", and
+        # the token-based FTS5 candidate stage can never agree with the full
+        # JSON scan.
+        if not matched:
+            continue
         key = doc["key"]
         entry = entries.get(key)
         if entry is None:

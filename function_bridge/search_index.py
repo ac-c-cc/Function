@@ -339,13 +339,21 @@ def search_candidates(database_root: Path, query: str, *,
         quoted = ['"' + token.replace('"', '""') + '"' for token in tokens]
         seen: set[tuple[str, str]] = set()
         candidates: list[dict[str, Any]] = []
-        # Strict AND first, then relaxed OR, both ordered by BM25.
+        truncated = False
+        # Strict AND first, then relaxed OR, both ordered by BM25. One extra
+        # row per expression detects a capped list: callers must then use the
+        # full JSON scan instead of silently reranking a partial pool (BM25
+        # order is not the RRF order, so the dropped tail can contain top-k
+        # documents).
         for expression in (" AND ".join(quoted), " OR ".join(quoted)):
             rows = con.execute(
                 "SELECT s.agent, s.session_id, s.title, s.workspace, s.updated_at "
                 "FROM docs JOIN sessions s ON s.rowid = docs.rowid "
                 "WHERE docs MATCH ? ORDER BY bm25(docs) LIMIT ?",
-                (expression, limit)).fetchall()
+                (expression, limit + 1)).fetchall()
+            if len(rows) > limit:
+                truncated = True
+                rows = rows[:limit]
             for agent, session_id, title, workspace, updated_at in rows:
                 key = (str(agent), str(session_id))
                 if key in seen:
@@ -358,7 +366,8 @@ def search_candidates(database_root: Path, query: str, *,
                     "workspace": workspace or "",
                     "updatedAt": updated_at,
                 })
-        return {"candidates": candidates, "meta": meta, "tokens": tokens}
+        return {"candidates": candidates, "meta": meta, "tokens": tokens,
+                "truncated": truncated}
     except sqlite3.Error:
         return None
     finally:

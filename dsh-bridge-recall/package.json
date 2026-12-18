@@ -1,0 +1,23 @@
+{
+  "name": "dsh-bridge-recall",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: automatically calls the local Function bridge POST /v2/recall on new user prompts and appends recalled cross-agent history snippets as reference context. Fails open and never blocks a turn.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "test.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

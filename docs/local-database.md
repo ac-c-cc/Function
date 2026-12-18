@@ -264,3 +264,19 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - 重新 `--ingest-now` + `force_body=True`：108 条记录（dsh 45、workbuddy 19、codebuddy 3、trae 29、orca 12）；覆盖报告（`scripts/eval_search.py --database E:\function\bridge\database`）：72 个可检索正文（66.7%）、36 个 metadata-only——dsh 24/45、workbuddy 18/19、codebuddy 1/3、trae 29/29、orca 0/12。
 - 生产 `search.db` 已生成（约 27MB，72 行），`/v2/database/status` 的 `searchIndex` 可见；`eval_search.py` fixture 指标与无答案误报保持通过。
 - 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项、`tests/test_adapter_contracts.py` 5 项、`tests/test_cursor.py` 2 项、`tests/test_recall.py` 6 项；read_driver 新增帧索引 2 项；云端防误删新增 5 项、429 重试 1 项；全量单测 172 项通过。
+
+### 2026-12-18 修复：排序证据门槛、后端等价与召回定位
+
+- **排序需要至少一个 token 证据**：`retrieval.rank_documents` 先要求文档命中至少一个 query token（拉丁词或 CJK 2-gram，标题/workspace 命中也算），`like`/`single` 字符覆盖通道只作为补充证据，不能单独让一篇文档成为命中。否则只靠共享常见汉字的噪声文档会占位，且 token 化 FTS5 候选池必然与全量 JSON 扫描不一致。
+- **FTS5 候选池完整性与新鲜元数据**：`search_candidates` 以 `limit+1` 探测截断并返回 `truncated`；`search_bodies` 用完整预算 `CANDIDATE_LIMIT=400`，仍截断时自动退回 JSON 全量扫描，不再重排残缺候选池。索引路径优先使用内存中的 `meta.json`（title/workspace/updatedAt）而不是 `sessions` 表里可能滞后的副本，消除时间衰减造成的排序差异。生产库 14 条宽/窄查询在 `backend=json` 与 `backend=index` 下 top-10 顺序完全一致。
+- **召回片段锚定真实命中事件**：`recall._matched_event_snippets` 只在缓存里的 user/assistant 事件中选片段，按命中的不同 query token 数排序，snippet 带该事件自己的 `eventSeq`（DSH 为 seq，NDJSON 为 id）与 `role`；优先 `user`/`assistant`，不再让 system prompt/tool 结果当第一命中。没有人类/助手事件命中（如仅标题命中）时保留搜索 snippet，但 `eventSeq`/`role` 明确为 null，不伪造定位。
+- **注入清洗**：`clean_recall_text` 的块级正则增加 `<reconstructed-memory>...</reconstructed-memory>`（DSH 记忆注入的真实标签）。
+- 新增回归测试：无 token 字符噪声不是命中、两后端对噪声文档结果一致、候选截断回退、`reconstructed-memory` 块清洗、召回片段落在正确的 user/assistant 事件。全量单测 177 项通过。
+
+### 2026-12-18 DSH 自动接线（`dsh-bridge-recall`）
+
+- 新增依赖无关的 DSH host 插件 `dsh-bridge-recall/`（不 import `@deepseek-ai/*`，避免 link 插件解析不到宿主模块）：监听 `agent/pre-step`，仅在 `decision.messages` 出现 `source.kind === 'user'` 的新用户消息时，取 `payload.messages` 最后一条用户文本调用本机 bridge `POST /v2/recall`。
+- 默认请求 `agents: ["workbuddy", "trae"]`、`limit: 3`、`maxSnippetChars: 240`、`timeoutMs: 900`、`redact: false`；响应片段格式化为 `<bridge-recall>…</bridge-recall>`，作为一条 `role: user`、`source: { kind: "plugin:bridge-recall", form: "recall" }` 的参考消息追加在消息末尾（不覆盖当前用户要求，且不会被当作新用户消息再次召回）。每个 `agent + turn` 只尝试一次；bridge 未启动、HTTP 非 2xx、超时、无 token 或解析失败均静默返回原 decision，不阻塞本轮。
+- Token 解析顺序：插件配置 `token` → 环境变量 `tokenEnv`（默认 `FUNCTION_BRIDGE_TOKEN`）→ `tokenFile`（文件内首尾空白裁掉）。profile `cordis.patch.yml` 中 `id: bridge-recall` 可覆盖默认配置。
+- 本地 profile 接线：`package.json` 的 `dependencies` 增加 `"dsh-bridge-recall": "link:E:/function/bridge/repo/dsh-bridge-recall"`，`dsh.profile.bundles` 增加 `"dsh-bridge-recall"`；`node_modules/dsh-bridge-recall` 为指向仓库目录的 junction；`cordis.patch.yml` 追加 `bridge-recall` 配置（当前 `tokenFile: E:/function/bridge/tmp/bridge-root/token.txt`）。DSH 需重启/重载 profile 后生效。
+- 验证：`dsh-bridge-recall/test.mjs` 用 DSH 自带 Node 运行通过（查询提取、注入格式与长度上限、每 turn 只调用一次、桥异常不抛出、缺 token 不请求）；真实 bridge 联调 `fetchRecall` 成功返回 WorkBuddy/Trae 片段并生成注入文本。

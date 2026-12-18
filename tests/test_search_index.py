@@ -94,6 +94,34 @@ class SearchIndexTests(unittest.TestCase):
         self.assertTrue(forced["searchDegraded"])
         self.assertEqual(forced["results"][0]["sessionId"], "dsh-coffee")
 
+    def test_tokenless_character_matches_stay_out_of_both_backends(self):
+        documents = [
+            {"id": "real", "agent": "dsh", "title": "",
+             "text": "用户喜欢喝冰美式咖啡，常去楼下。"},
+            {"id": "spaced", "agent": "dsh", "title": "",
+             "text": "冰 美 式 咖 啡"},
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            db = build_eval_db(documents, Path(raw))
+            sync_search_index(db.root, acquire_lock=False)
+            for backend in ("json", "index"):
+                out = db.search_bodies("冰美式咖啡", limit=5, backend=backend)
+                self.assertEqual([row["sessionId"] for row in out["results"]], ["real"],
+                                 backend)
+
+    def test_capped_candidates_fall_back_to_json_scan(self):
+        from unittest.mock import patch
+        from function_bridge.search_index import search_candidates
+        sync_search_index(self.dbroot, acquire_lock=False)
+        capped = search_candidates(self.dbroot, "bridge", limit=1)
+        self.assertIsNotNone(capped)
+        self.assertTrue(capped["truncated"])
+        with patch("function_bridge.local_db.CANDIDATE_LIMIT", 1):
+            resp = self.db.search_bodies("bridge", limit=5, backend="index")
+        self.assertEqual(resp["searchBackend"], "json-scan")
+        self.assertTrue(resp["searchDegraded"])
+        self.assertTrue(resp["returned"] > 0)
+
     def test_ingest_and_update_on_access_hooks_keep_index_fresh(self):
         # A workbuddy source file under the temp home; ingest caches + indexes it.
         source = self.root / ".workbuddy/projects/proj" / f"{UUID}.jsonl"

@@ -109,6 +109,8 @@ FUNCTION_BRIDGE_AGENT_TOKENS    per-agent 只读 token，格式 "trae=tokenA,orc
 
 **自动召回**：`POST /v2/recall` 接受 `sessionId`（读取当前会话尾部，自动排除当前会话）、`messages` 或 `text`，只从 user/assistant 文本构造查询（剔除工具输出、reasoning、`system-reminder`/记忆注入/上一轮 recall 结果），复用多通道检索返回候选会话与带 `eventSeq` 的命中片段；支持 `limit`（默认 5，上限 20）、`maxSnippetChars`（默认 400）、`maxQueryChars`（默认 1200）、`maxEvents`（默认 8）、`agents` 与 `redact`。响应带 `querySource`、`queryTokens`、`candidates`、`warnings`（如 `empty_query`），审计只记查询长度与 HMAC，不落原始对话文本；只读、不改会话或缓存，不调用 LLM。
 
+**DSH 自动接线**：`dsh-bridge-recall/` 是 DSH host 插件，在 `agent/pre-step` 遇到新用户消息（`source.kind === 'user'`）时调用 `/v2/recall`（默认 `agents: [workbuddy, trae]`、`limit: 3`、`timeoutMs: 900`），把命中片段作为一条 `source.kind = plugin:bridge-recall` 的参考消息追加在末尾；只对每个 `agent + turn` 尝试一次，bridge 未启动/超时/缺 token 时静默跳过，不阻塞也不拒绝本轮。配置在 DSH profile `cordis.patch.yml` 的 `bridge-recall` 条目（token 可用 `tokenEnv` 或 `tokenFile`）。
+
 ## 客户端示例
 
 健康检查：

@@ -1076,9 +1076,9 @@ class Handler(BaseHTTPRequestHandler):
                 histogram = summary.get("typeHistogram") or {}
                 message_count = sum(int(histogram.get(kind, 0) or 0)
                                     for kind in ("user/message", "assistant/message"))
-                start = max(0, message_count - 50)
+                start = max(0, message_count - 200)
                 result = read_session_log(
-                    self.bridge.dsh_home, raw_id, scope="messages", limit=50,
+                    self.bridge.dsh_home, raw_id, scope="messages", limit=200,
                     offset=start, cache_dir=self.bridge.root / "dsh-frame-cache")
             except ReadError as error:
                 return None, None, {"error": error.code, "message": error.message}

@@ -60,6 +60,70 @@ class RecallQueryTests(unittest.TestCase):
             [{"role": "user", "text": "a" * 100 + "TAIL"}], max_chars=10)
         self.assertEqual(long_built["query"], "aaaaaaTAIL")
 
+    def test_build_query_caps_long_assistant_and_keeps_user(self):
+        events = [
+            {"role": "user", "text": "尝试bridge新功能"},
+            {"role": "assistant", "text": "## 结论\n" + "噪声" * 900},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=300)
+        self.assertEqual(built["eventsUsed"], 2)
+        self.assertIn("尝试bridge新功能", built["query"])
+        self.assertIn("## 结论", built["query"])
+        self.assertLessEqual(len(built["query"]), 300)
+        cleaned = clean_recall_text("<reconstructed-memory>秘密记忆</reconstructed-memory>\n"
+                                    "<compacted-summary>旧摘要</compacted-summary>\n"
+                                    "(记忆依据: mem_1, mem_2)\n"
+                                    "The working directory changed from X to Y\n真正的需求")
+        self.assertEqual(cleaned, "真正的需求")
+
+    def test_build_query_prefers_substantive_latest_user_message(self):
+        events = [
+            {"role": "user", "text": "旧问题"},
+            {"role": "assistant", "text": "## 结论\n" + "技术细节 " * 200},
+            {"role": "user", "text": "跨 agent 接续工作：自动召回历史会话里的方案和约定，发现的问题请修复"},
+            {"role": "assistant", "text": "已修复，但还有遗留项"},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=1200)
+        self.assertEqual(built["eventsUsed"], 1)
+        self.assertEqual(built["query"], events[2]["text"])
+        self.assertNotIn("技术细节", built["query"])
+        self.assertNotIn("旧问题", built["query"])
+
+    def test_clean_strips_reconstructed_memory_block(self):
+        raw = ("<reconstructed-memory>\n旧的方案和结论\n</reconstructed-memory>\n"
+               "当前任务正文")
+        cleaned = clean_recall_text(raw)
+        self.assertNotIn("旧的方案", cleaned)
+        self.assertIn("当前任务正文", cleaned)
+
+
+class RecallSnippetTests(unittest.TestCase):
+    def test_snippets_anchor_on_the_matched_user_assistant_event(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            index = SessionIndex(tmp / "root", tmp)
+            db = LocalDatabase(tmp / "database", index)
+            db.ensure_layout()
+            sid = CURRENT
+            cache = db.session_path("workbuddy", sid)
+            cache.write_text(json.dumps({
+                "agent": "workbuddy", "canonicalSessionId": sid, "fidelity": "full",
+                "cachedAt": "2026-12-18T08:00:00Z", "events": [
+                    {"agent": "workbuddy", "id": "sys-1", "role": "system",
+                     "text": "bridge 系统提示词"},
+                    {"agent": "workbuddy", "id": "asst-1", "role": "assistant",
+                     "text": "结论：bridge 方案保留快照游标与帧索引，不改读取协议。"},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            result = recall(db, "bridge 快照游标 帧索引", agents=["workbuddy"], limit=5)
+            self.assertTrue(result["candidates"])
+            top = result["candidates"][0]
+            self.assertEqual(top["snippets"][0]["eventSeq"], "asst-1")
+            self.assertEqual(top["snippets"][0]["role"], "assistant")
+            self.assertNotIn("系统提示词", top["snippets"][0]["text"])
+            for snippet in top["snippets"]:
+                self.assertIn(snippet["role"], {"user", "assistant", None})
+
 
 class RecallEndpointTests(unittest.TestCase):
     def setUp(self):

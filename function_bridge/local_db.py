@@ -58,10 +58,11 @@ try:  # package import vs direct execution
     from .read_driver import _decompress as _dsh_decompress
     from .read_driver import extract_text as _dsh_extract_text
     from .retrieval import (
-        SEARCH_VERSION, query_cjk_chars, rank_documents, tokenize_query,
+        SEARCH_VERSION, rank_documents, tokenize_query,
     )
     from .search_index import (
-        search_candidates, search_index_status, session_body, sync_search_index,
+        CANDIDATE_LIMIT, search_candidates, search_index_status, session_body,
+        sync_search_index,
     )
 except ImportError:  # pragma: no cover
     from session_index import canonical_id  # noqa: F401
@@ -69,10 +70,11 @@ except ImportError:  # pragma: no cover
     from read_driver import _decompress as _dsh_decompress
     from read_driver import extract_text as _dsh_extract_text
     from retrieval import (
-        SEARCH_VERSION, query_cjk_chars, rank_documents, tokenize_query,
+        SEARCH_VERSION, rank_documents, tokenize_query,
     )
     from search_index import (
-        search_candidates, search_index_status, session_body, sync_search_index,
+        CANDIDATE_LIMIT, search_candidates, search_index_status, session_body,
+        sync_search_index,
     )
 
 
@@ -1154,59 +1156,69 @@ class LocalDatabase:
             documents: list[dict[str, Any]] = []
             used_index = False
             if backend != "json" and tokens:
-                # Candidate pool scales with the requested page size; the
-                # reranker still runs the full multi-channel scoring on it.
-                index_result = search_candidates(
-                    self.root, q, limit=min(max(cap * 4, 20), 200))
+                # Use the full candidate budget. If even that caps the BM25
+                # list, fall through to the JSON scan: reranking a partial
+                # pool would silently disagree with the JSON backend.
+                index_result = search_candidates(self.root, q, limit=CANDIDATE_LIMIT)
                 if index_result is None:
+                    search_degraded = backend == "index"
+                elif index_result.get("truncated"):
+                    # Partial FTS candidate list: correctness first. Forced
+                    # index mode reports the fallback as degraded; auto mode
+                    # simply reports searchBackend=json-scan.
                     search_degraded = backend == "index"
                 else:
                     candidates = [item for item in index_result.get("candidates", [])
                                   if item.get("agent") in wanted]
-                    if candidates or not query_cjk_chars(q):
-                        used_index = True
-                        search_backend = "sqlite-fts5"
-                        index_meta = index_result.get("meta", {})
-                        if agents is not None:
-                            scanned = sum(int(index_meta.get(f"agent:{agent}:scanned", 0) or 0)
-                                          for agent in wanted)
-                            without_body = sum(
-                                int(index_meta.get(f"agent:{agent}:withoutBody", 0) or 0)
-                                for agent in wanted)
-                        else:
-                            scanned = int(index_meta.get("scannedSessions", 0) or 0)
-                            without_body = int(index_meta.get("sessionsWithoutBody", 0) or 0)
-                        for candidate in candidates:
-                            agent = str(candidate["agent"])
-                            session_id = str(candidate["sessionId"])
-                            path = self.agent_dir(agent) / "sessions" / f"{session_id}.json"
-                            try:
-                                doc = json.loads(path.read_text(encoding="utf-8"))
-                            except (OSError, ValueError):
-                                continue
-                            if not isinstance(doc, dict):
-                                continue
-                            body = session_body(doc.get("events"))
-                            if not body:
-                                continue
-                            rec = meta.get((agent, session_id))
-                            title = candidate.get("title") or (
-                                (rec.title if rec is not None else None) or "")
-                            workspace = candidate.get("workspace") or (
-                                (rec.workspace if rec is not None else None) or "")
-                            documents.append({
-                                "key": (agent, session_id),
-                                "agent": agent,
-                                "sessionId": session_id,
-                                "body": body,
-                                "title": title,
-                                "workspace": workspace,
-                                "fidelity": doc.get("fidelity"),
-                                "cachedAt": doc.get("cachedAt"),
-                                "updatedAt": candidate.get("updatedAt") or (
-                                    (rec.updated_at if rec is not None else None)
-                                    or doc.get("cachedAt")),
-                            })
+                    used_index = True
+                    search_backend = "sqlite-fts5"
+                    index_meta = index_result.get("meta", {})
+                    if agents is not None:
+                        scanned = sum(int(index_meta.get(f"agent:{agent}:scanned", 0) or 0)
+                                      for agent in wanted)
+                        without_body = sum(
+                            int(index_meta.get(f"agent:{agent}:withoutBody", 0) or 0)
+                            for agent in wanted)
+                    else:
+                        scanned = int(index_meta.get("scannedSessions", 0) or 0)
+                        without_body = int(index_meta.get("sessionsWithoutBody", 0) or 0)
+                    for candidate in candidates:
+                        agent = str(candidate["agent"])
+                        session_id = str(candidate["sessionId"])
+                        path = self.agent_dir(agent) / "sessions" / f"{session_id}.json"
+                        try:
+                            doc = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if not isinstance(doc, dict):
+                            continue
+                        body = session_body(doc.get("events"))
+                        if not body:
+                            continue
+                        rec = meta.get((agent, session_id))
+                        # Fresh in-memory meta wins over the index's copy:
+                        # the FTS row is only rewritten when the body file
+                        # changes, so title/updatedAt there can lag behind
+                        # meta.json and would skew time decay versus the
+                        # JSON backend. Candidate values are the fallback
+                        # when the record is not loaded.
+                        title = ((rec.title if rec is not None else None)
+                                 or candidate.get("title") or "")
+                        workspace = ((rec.workspace if rec is not None else None)
+                                     or candidate.get("workspace") or "")
+                        documents.append({
+                            "key": (agent, session_id),
+                            "agent": agent,
+                            "sessionId": session_id,
+                            "body": body,
+                            "title": title,
+                            "workspace": workspace,
+                            "fidelity": doc.get("fidelity"),
+                            "cachedAt": doc.get("cachedAt"),
+                            "updatedAt": ((rec.updated_at if rec is not None else None)
+                                          or candidate.get("updatedAt")
+                                          or doc.get("cachedAt")),
+                        })
             if not used_index:
                 for agent in wanted:
                     directory = self.agent_dir(agent) / "sessions"

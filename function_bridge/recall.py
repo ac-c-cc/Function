@@ -23,13 +23,15 @@ MIN_SNIPPET_CHARS = 80
 MAX_SNIPPET_CHARS = 2000
 
 _INJECTION_BLOCK_RE = re.compile(
-    r"<(system-reminder|environment_context|recall|memory)[^>]*>.*?</\1>",
+    r"<(system-reminder|environment_context|recall|memory|reconstructed-memory|compacted-summary)"
+    r"[^>]*>.*?</\1>",
     re.IGNORECASE | re.DOTALL,
 )
 _INJECTION_PREFIXES = (
     "# agents.md",
     "<system-reminder",
     "<environment",
+    "<reconstructed-memory",
     "reconstructed-memory",
     "previous conversation summary",
     "memory context",
@@ -37,6 +39,11 @@ _INJECTION_PREFIXES = (
     "tool_result",
     "tool_use",
     "<recall",
+    "<compacted-summary",
+    "(记忆依据:",
+    "记忆依据:",
+    "the user changed the approval policy",
+    "the working directory changed from",
 )
 
 
@@ -88,63 +95,128 @@ def _event_text(event: dict[str, Any]) -> str:
 
 def build_recall_query(events: Any, *, max_events: int = DEFAULT_MAX_EVENTS,
                        max_chars: int = DEFAULT_MAX_QUERY_CHARS) -> dict[str, Any]:
-    """Build a tail query from the last ``max_events`` user/assistant texts."""
+    """Build a tail query from the last ``max_events`` user/assistant texts.
+
+    Long assistant messages are capped from the head (their tail is often
+    code/tool noise), while the latest user message is preserved when the
+    query has to be truncated.
+    """
     if not isinstance(events, list):
         return {"query": "", "eventsUsed": 0}
-    tail: list[str] = []
+    items: list[tuple[str, str]] = []
     for event in events:
         if not isinstance(event, dict):
             continue
-        if _event_role(event) is None:
+        role = _event_role(event)
+        if role is None:
             continue
         cleaned = clean_recall_text(_event_text(event))
         if cleaned:
-            tail.append(cleaned)
-    tail = tail[-max(1, max_events):]
-    query = "\n".join(tail)
+            items.append((role, cleaned))
+    selected = items[-max(1, max_events):]
+    if not selected:
+        return {"query": "", "eventsUsed": 0}
+    user_cap = max(120, max_chars // 2)
+    assistant_cap = max(120, max_chars // 3)
+    chosen: list[tuple[str, str]] = []
+    for role, text in selected:
+        cap = user_cap if role == "user" else assistant_cap
+        chosen.append((role, text[:cap]))
+    latest_user_pair = next(((role, text) for role, text in reversed(chosen)
+                             if role == "user"), None)
+    if latest_user_pair is not None and len(latest_user_pair[1]) >= 20:
+        # A substantive latest user instruction is the cleanest recall query;
+        # older assistant summaries and troubleshooting turns would otherwise
+        # flood tokenization with unrelated technical terms.
+        return {"query": latest_user_pair[1][-max_chars:].strip(), "eventsUsed": 1}
+    query = "\n".join(text for _, text in chosen)
+    latest_user = next((text for role, text in reversed(chosen) if role == "user"), "")
+    if len(query) > max_chars:
+        if latest_user:
+            latest_user = latest_user[-max_chars:]
+            budget = max_chars - len(latest_user)
+            if budget > 0:
+                prefix = "\n".join(text for role, text in chosen
+                                   if not (role == "user" and text == latest_user))
+                if prefix:
+                    query = prefix[-budget:] + "\n" + latest_user
+                else:
+                    query = latest_user
+            else:
+                query = latest_user
+        else:
+            query = query[-max_chars:]
     if len(query) > max_chars:
         query = query[-max_chars:]
-    return {"query": query.strip(), "eventsUsed": len(tail)}
+    return {"query": query.strip(), "eventsUsed": len(selected)}
 
 
-def _locate_event(db: Any, agent: str, session_id: str,
-                  query_tokens: list[str], fallback: str,
-                  max_chars: int) -> dict[str, Any]:
-    """Find the first cached event containing a query token for snippet定位."""
-    fallback_text = (fallback or "").strip()
+def _event_identifier(event: dict[str, Any]) -> Any:
+    """Stable per-event locator: DSH uses seq, NDJSON agents use id."""
+    value = event.get("seq")
+    if value is None:
+        value = event.get("id")
+    return value
+
+
+def _matched_event_snippets(db: Any, agent: str, session_id: str,
+                            query_tokens: list[str], max_chars: int,
+                            limit: int = 2) -> list[dict[str, Any]]:
+    """Build snippets from the cached user/assistant events that actually match.
+
+    The search backend already ranked the session; this step only anchors the
+    quoted text. It deliberately ignores system prompts, tool results and
+    reasoning rows: recall candidates should quote what a person or the
+    assistant said, and the event that contains the most distinct query
+    tokens is the one whose seq/id is returned. `eventSeq` is therefore the
+    matched event's own seq (or id for NDJSON agents), not the first
+    occurrence of any token anywhere in the session."""
     try:
         cached = db.read_cached(agent, session_id) if db is not None else None
     except Exception:
         cached = None
-    if cached:
-        for event in cached.get("events") or []:
-            if not isinstance(event, dict):
-                continue
-            text = event.get("text")
-            if not isinstance(text, str) or not text:
-                continue
-            low = text.lower()
-            for token in query_tokens:
-                position = low.find(token)
-                if position < 0:
-                    continue
-                half = max_chars // 2
-                start = max(0, position - half)
-                end = min(len(text), position + len(token) + half)
-                snippet = re.sub(r"\s+", " ", text[start:end]).strip()[:max_chars]
-                event_seq = event.get("seq")
-                if event_seq is None:
-                    event_seq = event.get("id")
-                return {
-                    "eventSeq": event_seq,
-                    "role": event.get("role") or event.get("type"),
-                    "text": snippet,
-                }
-    return {
-        "eventSeq": None,
-        "role": None,
-        "text": re.sub(r"\s+", " ", fallback_text).strip()[:max_chars],
-    }
+    if not cached:
+        return []
+    tokens = list(dict.fromkeys(str(t) for t in query_tokens if t))
+    scored: list[tuple[int, int, int, dict[str, Any], list[int]]] = []
+    for index, event in enumerate(cached.get("events") or []):
+        if not isinstance(event, dict) or _event_role(event) is None:
+            continue
+        text = clean_recall_text(_event_text(event)).strip()
+        if not text:
+            continue
+        low = text.lower()
+        positions: list[int] = []
+        hits = 0
+        for token in tokens:
+            position = low.find(token)
+            if position >= 0:
+                positions.append(position)
+                hits += min(low.count(token), 10)
+        if not positions:
+            continue
+        scored.append((len(positions), hits, index, event, positions))
+    scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _distinct, _hits, _index, event, positions in scored:
+        text = clean_recall_text(_event_text(event)).strip()
+        start = max(0, positions[0] - max_chars // 2)
+        end = min(len(text), start + max_chars)
+        start = max(0, end - max_chars)
+        snippet = re.sub(r"\s+", " ", text[start:end]).strip()[:max_chars]
+        key = snippet.lower()
+        if not snippet or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "eventSeq": _event_identifier(event),
+            "role": event.get("role") or event.get("type"),
+            "text": snippet,
+        })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def recall(db: Any, query_text: str, *, agents: list[str],
@@ -199,17 +271,21 @@ def recall(db: Any, query_text: str, *, agents: list[str],
         seen_sessions.add(key)
         if signature:
             seen_content.add(signature)
-        located = _locate_event(db, agent, session_id, query_tokens,
-                                first_snippet, snippet_cap)
+        snippets = _matched_event_snippets(
+            db, agent, session_id, query_tokens, snippet_cap, limit=2)
+        if not snippets:
+            # No user/assistant event carries a query token (e.g. a title-only
+            # match): keep a cleaned search snippet, but say plainly that it
+            # has no event locator. Injected-only matches are dropped.
+            for raw in snippets_source[:2]:
+                text = clean_recall_text(str(raw))[:snippet_cap]
+                if text:
+                    snippets.append({"eventSeq": None, "role": None, "text": text})
+            if not snippets:
+                continue
         if redact:
-            located["text"] = redact_text(located.get("text") or "")[0]
-        snippets = [located]
-        if len(snippets_source) > 1:
-            second_text = str(snippets_source[1])[:snippet_cap]
-            if redact:
-                second_text = redact_text(second_text)[0]
-            if second_text and second_text != located.get("text"):
-                snippets.append({"eventSeq": None, "role": None, "text": second_text})
+            for snippet in snippets:
+                snippet["text"] = redact_text(snippet.get("text") or "")[0]
         candidates.append({
             "agent": agent,
             "sessionId": session_id,

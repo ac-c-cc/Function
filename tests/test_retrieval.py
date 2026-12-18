@@ -65,6 +65,14 @@ class RankDocumentsTests(unittest.TestCase):
         ]
         self.assertEqual(rank_documents("definitely-absent-term", docs), [])
 
+    def test_character_overlap_without_a_token_is_not_a_hit(self):
+        # Sharing most CJK characters but none of the query's bigram tokens
+        # must not create a hit via the like/single lanes (otherwise a JSON
+        # scan and the token-based FTS5 candidates disagree).
+        docs = [{"key": ("dsh", "chars"), "title": "", "workspace": "",
+                 "body": "量 子 纠 缠 火 箭 发 动 机", "updatedAt": None}]
+        self.assertEqual(rank_documents("量子纠缠火箭发动机", docs), [])
+
     def test_rrf_constant_and_empty_query(self):
         self.assertEqual(RRF_K, 60)
         self.assertEqual(rank_documents("", [{"key": ("a", "b"), "body": "x"}]), [])
