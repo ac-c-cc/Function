@@ -1,7 +1,7 @@
 {
   "name": "dsh-bridge-recall",
   "version": "0.1.0",
-  "description": "DeepSeek Harness plugin: automatically calls the local Function bridge POST /v2/recall on new user prompts and appends recalled cross-agent history snippets as reference context. Fails open and never blocks a turn.",
+  "description": "DeepSeek Harness plugin: exposes the local Function bridge POST /v2/recall as an on-demand tool (bridge_recall) so the model can recall cross-agent history snippets when needed.",
   "type": "module",
   "main": "index.js",
   "exports": {

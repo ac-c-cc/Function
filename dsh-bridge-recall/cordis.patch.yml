@@ -12,7 +12,6 @@
         limit: 3
         maxSnippetChars: 240
         maxQueryChars: 1200
-        maxChars: 1200
-        timeoutMs: 900
-        minQueryChars: 4
+        maxChars: 1600
+        timeoutMs: 5000
         redact: false

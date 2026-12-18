@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
-import { apply, buildRecallQuery, fetchRecall, formatCandidates, normalizeConfig } from './index.js'
+import {
+  TOOL_NAME,
+  apply,
+  createToolDefinition,
+  formatCandidates,
+  formatToolResult,
+  normalizeConfig,
+  requestRecall,
+  resolveToken,
+} from './index.js'
 
 const cfg = normalizeConfig({
   token: 'test-token',
@@ -8,45 +17,14 @@ const cfg = normalizeConfig({
   timeoutMs: 200,
 })
 
-const userMessage = (text) => ({
-  id: 'u1',
-  role: 'user',
-  source: { kind: 'user' },
-  content: [{ type: 'text', text }],
-})
+// Token resolution order: explicit token > env > token file.
+assert.equal(resolveToken(cfg, {}), 'test-token')
+assert.equal(resolveToken(normalizeConfig({ token: '', tokenEnv: 'TEST_BRIDGE_TOKEN' }), { TEST_BRIDGE_TOKEN: 'env-token' }), 'env-token')
+assert.equal(resolveToken(normalizeConfig({ token: '', tokenEnv: '', tokenFile: 'Z:/does/not/exist' }), {}), '')
 
-// Query extraction: latest user text only, ignores plugin injections and short text.
-assert.equal(buildRecallQuery([
-  userMessage('旧问题'),
-  { id: 'r1', role: 'user', source: { kind: 'plugin:bridge-recall' }, content: [{ type: 'text', text: '注入内容' }] },
-  userMessage('跨 agent 自动召回历史方案'),
-], cfg), '跨 agent 自动召回历史方案')
-assert.equal(buildRecallQuery([userMessage('x')], cfg), '')
-assert.equal(buildRecallQuery([userMessage('long query'), { role: 'assistant', content: [{ type: 'text', text: 'reply' }] }], cfg), 'long query')
-
-// Injection formatting caps length and skips candidates without snippets.
-const formatted = formatCandidates([
-  { agent: 'trae', sessionId: 's1', title: '查询进程退出', snippets: [{ text: '有界退出方案' }] },
-  { agent: 'dsh', sessionId: 's2', title: 'empty', snippets: [] },
-], cfg)
-assert.match(formatted, /^<bridge-recall>/)
-assert.match(formatted, /\[trae\] 查询进程退出 \(s1\): 有界退出方案/)
-assert.doesNotMatch(formatted, /s2/)
-assert.ok(formatCandidates([], cfg) === '')
-const capped = formatCandidates([{ agent: 'trae', sessionId: 's1', title: 't', snippets: [{ text: 'x'.repeat(5000) }] }], normalizeConfig({ maxChars: 300, maxSnippetChars: 100 }))
-assert.ok(capped.length <= 300)
-
-// apply(): injects once per turn, uses tail position, source kind is plugin-tagged.
-let handler
-const ctx = { on(event, fn) { if (event === 'agent/pre-step') handler = fn } }
-apply(ctx, { ...cfg, token: 'test-token' })
-assert.equal(typeof handler, 'function')
-
-let fetchCalls = 0
+// requestRecall: request shape, success, HTTP failure, network failure, missing token.
 let lastRequest
-const originalFetch = globalThis.fetch
-globalThis.fetch = async (url, init) => {
-  fetchCalls += 1
+const okFetch = async (url, init) => {
   lastRequest = { url, init, body: JSON.parse(init.body) }
   return {
     ok: true,
@@ -60,45 +38,77 @@ globalThis.fetch = async (url, init) => {
     },
   }
 }
+const ok = await requestRecall(cfg, '跨 agent 自动召回退出收尾方案', { fetchImpl: okFetch })
+assert.equal(ok.ok, true)
+assert.equal(ok.candidates.length, 1)
+assert.equal(lastRequest.url, cfg.url)
+assert.equal(lastRequest.init.headers.Authorization, 'Bearer test-token')
+assert.equal(lastRequest.body.text, '跨 agent 自动召回退出收尾方案')
+assert.deepEqual(lastRequest.body.agents, ['workbuddy', 'trae'])
+
+const httpFail = await requestRecall(cfg, 'q', { fetchImpl: async () => ({ ok: false, status: 503 }) })
+assert.deepEqual(httpFail, { ok: false, reason: 'http_503', candidates: [] })
+const netFail = await requestRecall(cfg, 'q', { fetchImpl: async () => { throw new Error('bridge down') } })
+assert.deepEqual(netFail, { ok: false, reason: 'network', candidates: [] })
+let called = false
+const noToken = normalizeConfig({ token: '', tokenEnv: 'MISSING_BRIDGE_TOKEN', tokenFile: '' })
+const missing = await requestRecall(noToken, 'q', { fetchImpl: async () => { called = true; return { ok: true, json: async () => ({ candidates: [] }) } } })
+assert.deepEqual(missing, { ok: false, reason: 'missing_token', candidates: [] })
+assert.equal(called, false)
+
+// Formatting and status messages.
+const formatted = formatCandidates(ok.candidates, cfg)
+assert.match(formatted, /^\- \[trae\] 查询进程退出相关说明 \(s1\): 有界退出/)
+assert.equal(formatCandidates([{ agent: 'dsh', sessionId: 's2', title: 'empty', snippets: [] }], cfg), '')
+const capped = formatCandidates([{ agent: 'trae', sessionId: 's1', title: 't', snippets: [{ text: 'x'.repeat(5000) }] }], normalizeConfig({ maxChars: 300, maxSnippetChars: 100 }))
+assert.ok(capped.length <= 300)
+assert.match(formatToolResult(ok, cfg), /仅供背景参考/)
+assert.equal(formatToolResult({ ok: true, candidates: [] }, cfg), '未找到相关的历史会话片段。')
+assert.match(formatToolResult(missing, cfg), /未配置 token/)
+assert.match(formatToolResult(netFail, cfg), /不可用或返回错误/)
+
+// apply(): registers the on-demand tool and does not install an automatic pre-step hook.
+let registered
+let hookCalled = false
+const ctx = {
+  tools: { register(def) { registered = def } },
+  on() { hookCalled = true },
+}
+apply(ctx, { token: 'test-token', agents: ['workbuddy', 'trae'], limit: 2, timeoutMs: 200 })
+assert.equal(hookCalled, false)
+assert.equal(registered.name, TOOL_NAME)
+assert.equal(registered.parameters.required[0], 'query')
+assert.equal(typeof registered.execute, 'function')
+assert.equal(typeof registered.output.render, 'function')
+assert.deepEqual(registered.output.render({}, 'text'), [{ type: 'text', text: 'text' }])
+
+const originalFetch = globalThis.fetch
+globalThis.fetch = okFetch
 try {
-  const agent = { id: 'a1' }
-  const baseMessages = [userMessage('跨 agent 自动召回退出收尾方案')]
-  const next = async () => ({ kind: 'enter', messages: baseMessages })
-  const first = await handler({ agent, turn: 1, messages: baseMessages, signal: new AbortController().signal }, next)
-  assert.equal(first.kind, 'enter')
-  assert.equal(first.messages.length, 2)
-  const injected = first.messages[1]
-  assert.equal(injected.role, 'user')
-  assert.equal(injected.source.kind, 'plugin:bridge-recall')
-  assert.match(injected.content[0].text, /查询进程退出相关说明/)
-  assert.equal(fetchCalls, 1)
-  assert.equal(lastRequest.url, cfg.url)
-  assert.equal(lastRequest.init.headers.Authorization, 'Bearer test-token')
+  const text = await registered.execute({ query: '跨 agent 自动召回退出收尾方案' }, { signal: new AbortController().signal })
+  assert.match(text, /查询进程退出相关说明/)
+  assert.match(text, /仅供背景参考/)
   assert.equal(lastRequest.body.text, '跨 agent 自动召回退出收尾方案')
-  assert.deepEqual(lastRequest.body.agents, ['workbuddy', 'trae'])
 
-  const second = await handler({ agent, turn: 1, messages: baseMessages, signal: new AbortController().signal }, next)
-  assert.equal(second.messages.length, 1)
-  assert.equal(fetchCalls, 1)
+  const override = await registered.execute({ query: '另一个问题', agents: ['dsh'], limit: 5, maxSnippetChars: 120, redact: true }, { signal: new AbortController().signal })
+  assert.match(override, /仅供背景参考/)
+  assert.deepEqual(lastRequest.body.agents, ['dsh'])
+  assert.equal(lastRequest.body.limit, 5)
+  assert.equal(lastRequest.body.maxSnippetChars, 120)
+  assert.equal(lastRequest.body.redact, true)
 
-  const turn2 = await handler({ agent, turn: 2, messages: [userMessage('另一个问题')], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [userMessage('另一个问题')] }))
-  assert.equal(turn2.messages.length, 2)
-  assert.equal(fetchCalls, 2)
-
-  // Bridge failure is swallowed; the original decision is returned unchanged.
-  globalThis.fetch = async () => { throw new Error('bridge down') }
-  const failed = await handler({ agent, turn: 3, messages: [userMessage('桥不可用')], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [userMessage('桥不可用')] }))
-  assert.equal(failed.kind, 'enter')
-  assert.equal(failed.messages.length, 1)
+  assert.equal(await registered.execute({ query: '   ' }, { signal: new AbortController().signal }), 'query 不能为空。')
 } finally {
   globalThis.fetch = originalFetch
 }
 
-// Missing token skips without calling fetch.
-const noToken = normalizeConfig({ token: '', tokenEnv: 'MISSING_BRIDGE_TOKEN', tokenFile: '' })
-let called = false
-const skipped = await fetchRecall(noToken, 'query', { fetchImpl: async () => { called = true; return { ok: true, json: async () => ({ candidates: [] }) } } })
-assert.equal(skipped, '')
-assert.equal(called, false)
+// Disabled config registers nothing; missing tools service is a no-op.
+let registeredDisabled = false
+apply({ tools: { register() { registeredDisabled = true } } }, { enabled: false })
+assert.equal(registeredDisabled, false)
+apply({}, { enabled: true })
+
+// createToolDefinition exposes a stable name.
+assert.equal(createToolDefinition(cfg).name, 'bridge_recall')
 
 console.log('dsh-bridge-recall tests passed')

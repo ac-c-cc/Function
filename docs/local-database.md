@@ -273,10 +273,11 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - **注入清洗**：`clean_recall_text` 的块级正则增加 `<reconstructed-memory>...</reconstructed-memory>`（DSH 记忆注入的真实标签）。
 - 新增回归测试：无 token 字符噪声不是命中、两后端对噪声文档结果一致、候选截断回退、`reconstructed-memory` 块清洗、召回片段落在正确的 user/assistant 事件。全量单测 177 项通过。
 
-### 2026-12-18 DSH 自动接线（`dsh-bridge-recall`）
+### 2026-12-18 DSH 能力插件（`dsh-bridge-recall`）
 
-- 新增依赖无关的 DSH host 插件 `dsh-bridge-recall/`（不 import `@deepseek-ai/*`，避免 link 插件解析不到宿主模块）：监听 `agent/pre-step`，仅在 `decision.messages` 出现 `source.kind === 'user'` 的新用户消息时，取 `payload.messages` 最后一条用户文本调用本机 bridge `POST /v2/recall`。
-- 默认请求 `agents: ["workbuddy", "trae"]`、`limit: 3`、`maxSnippetChars: 240`、`timeoutMs: 900`、`redact: false`；响应片段格式化为 `<bridge-recall>…</bridge-recall>`，作为一条 `role: user`、`source: { kind: "plugin:bridge-recall", form: "recall" }` 的参考消息追加在消息末尾（不覆盖当前用户要求，且不会被当作新用户消息再次召回）。每个 `agent + turn` 只尝试一次；bridge 未启动、HTTP 非 2xx、超时、无 token 或解析失败均静默返回原 decision，不阻塞本轮。
+- 新增依赖无关的 DSH host 插件 `dsh-bridge-recall/`（不 import `@deepseek-ai/*`，避免 link 插件解析不到宿主模块）：通过 `ctx.tools.register` 注册 `bridge_recall` 工具，由模型按需调用；不再监听 `agent/pre-step`，不自动注入上下文。
+- 工具参数：`query`（必填自然语言查询）、`agents`（可选覆盖默认 agent 列表）、`limit`（1–10）、`maxSnippetChars`（80–2000）、`redact`（可选）。默认配置：`agents: ["workbuddy", "trae"]`、`limit: 3`、`maxSnippetChars: 240`、`maxQueryChars: 1200`、`maxChars: 1600`、`timeoutMs: 5000`、`redact: false`。
+- 工具执行调用 `POST /v2/recall`，把候选片段格式化为带 `[agent] 标题 (sessionId)` 与 snippet 的文本返回；无命中返回“未找到相关的历史会话片段。”；缺 token / HTTP 错误 / 超时 / 网络失败返回简短状态文本，不抛异常。
 - Token 解析顺序：插件配置 `token` → 环境变量 `tokenEnv`（默认 `FUNCTION_BRIDGE_TOKEN`）→ `tokenFile`（文件内首尾空白裁掉）。profile `cordis.patch.yml` 中 `id: bridge-recall` 可覆盖默认配置。
 - 本地 profile 接线：`package.json` 的 `dependencies` 增加 `"dsh-bridge-recall": "link:E:/function/bridge/repo/dsh-bridge-recall"`，`dsh.profile.bundles` 增加 `"dsh-bridge-recall"`；`node_modules/dsh-bridge-recall` 为指向仓库目录的 junction；`cordis.patch.yml` 追加 `bridge-recall` 配置（当前 `tokenFile: E:/function/bridge/tmp/bridge-root/token.txt`）。DSH 需重启/重载 profile 后生效。
-- 验证：`dsh-bridge-recall/test.mjs` 用 DSH 自带 Node 运行通过（查询提取、注入格式与长度上限、每 turn 只调用一次、桥异常不抛出、缺 token 不请求）；真实 bridge 联调 `fetchRecall` 成功返回 WorkBuddy/Trae 片段并生成注入文本。
+- 验证：`dsh-bridge-recall/test.mjs` 用 DSH 自带 Node 运行通过（token 解析、请求体/响应格式、HTTP/网络/缺 token 状态、工具注册且无 pre-step hook、参数覆盖、空 query）；真实 bridge 联调 `requestRecall` 成功返回 WorkBuddy/Trae 片段并生成工具结果文本。
