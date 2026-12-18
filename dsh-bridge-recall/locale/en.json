@@ -1,0 +1,5 @@
+{
+  "meta": {
+    "description": "DeepSeek Harness plugin: exposes the local Function bridge POST /v2/recall as an on-demand tool (bridge_recall) so the model can recall cross-agent history snippets when needed."
+  }
+}

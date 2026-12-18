@@ -1,0 +1,5 @@
+{
+  "meta": {
+    "description": "将本机 Function bridge 的 POST /v2/recall 接口封装为按需工具 bridge_recall，让模型在需要时以只读方式检索其他智能体的历史会话片段。"
+  }
+}
