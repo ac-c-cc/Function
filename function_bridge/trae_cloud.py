@@ -41,6 +41,20 @@ CLOUD_TIMEOUT = 15.0
 CLOUD_PAGE_SIZE_SESSIONS = 100
 CLOUD_PAGE_SIZE_MESSAGES = 200
 CLOUD_MAX_PAGES = 50
+CLOUD_RETRY_ATTEMPTS = 3
+CLOUD_RETRY_BASE_DELAY = 0.5
+CLOUD_RETRY_MAX_DELAY = 2.0
+RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+
+
+def _retry_delay(attempt: int, error: Exception) -> float:
+    headers = getattr(error, "headers", None)
+    retry_after = headers.get("Retry-After") if headers else None
+    try:
+        delay = float(retry_after)
+    except (TypeError, ValueError):
+        delay = CLOUD_RETRY_BASE_DELAY * (2 ** attempt)
+    return max(0.0, min(delay, CLOUD_RETRY_MAX_DELAY))
 
 
 class CloudError(RuntimeError):
@@ -262,16 +276,22 @@ def _headers(token: str) -> dict[str, str]:
 
 
 def _get_json(url: str, token: str, timeout: float) -> dict[str, Any]:
-    request = urllib.request.Request(url, headers=_headers(token), method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            doc = json.loads(response.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace")[:200]
-        code = "token_expired" if error.code in (401, 403) else "http_error"
-        raise CloudError(f"cloud API HTTP {error.code}: {body}", code) from error
-    except (urllib.error.URLError, OSError, ValueError) as error:
-        raise CloudError(f"cloud API request failed: {error}", "network") from error
+    doc: Any = None
+    for attempt in range(CLOUD_RETRY_ATTEMPTS):
+        request = urllib.request.Request(url, headers=_headers(token), method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                doc = json.loads(response.read().decode("utf-8", errors="replace"))
+            break
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", errors="replace")[:200]
+            if error.code in RETRYABLE_HTTP and attempt + 1 < CLOUD_RETRY_ATTEMPTS:
+                time.sleep(_retry_delay(attempt, error))
+                continue
+            code = "token_expired" if error.code in (401, 403) else "http_error"
+            raise CloudError(f"cloud API HTTP {error.code}: {body}", code) from error
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise CloudError(f"cloud API request failed: {error}", "network") from error
     if not isinstance(doc, dict):
         raise CloudError("cloud API returned a non-object", "bad_response")
     if doc.get("code") not in (None, 0):

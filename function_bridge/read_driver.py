@@ -10,10 +10,10 @@ conversation is in `~/.dsh/sessions/<slug>/<id>/session.v4.jsonl.zstd`.
 
 Concrete layout verified on 2026-12-13 against 29 real logs
 ------------------------------------------------------------
-* `session.v4.jsonl.zstd` is a **concatenation of zstd frames**, one frame
-  per NDJSON event. `ZstdDecompressor().decompress()` returns only the FIRST
-  frame (a 6.35 MB log yields a 186-byte `session` header). Use
-  `stream_reader()` to get the whole stream.
+* `session.v4.jsonl.zstd` is a **concatenation of zstd frames**. A frame does
+  NOT map 1:1 to an NDJSON event (measured: 210 frames / 440 events in one log;
+  3970 frames / seq 7098 in a larger log). `decompress()` only returns the
+  first frame; `stream_reader()` returns the whole stream.
 * Event shape: `{"type": ..., "seq": ..., "time": ..., "data": {...}}`.
   Message events carry text in
     - `user/message`:      `data.content[]`
@@ -21,6 +21,15 @@ Concrete layout verified on 2026-12-13 against 29 real logs
   where each content part is `{"type": "text"|"reasoning"|..., "text": "..."}`.
 * Deleted sessions live in `~/.dsh/trash/<id>-<timestamp>/<slug>/<id>/`;
   they are NOT in the bridge's `sessions()` index.
+
+Frame index
+-----------
+A derived frame index (offset/compressed length/decompressed length, line
+boundary flag, per-frame event-type histogram) is cached in the bridge root
+(never in the session directory) and invalidated by path/size/mtime. Summary
+reads need no decompression; event/message windows only decompress the frames
+covering the requested matched-event range (tail reads only touch tail
+frames). The index stores counts and timestamps only, never event text.
 
 Safety model
 ------------
@@ -30,9 +39,12 @@ text into the audit journal. The HTTP bearer token still gates the request.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import re
+import threading
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -53,6 +65,11 @@ DEFAULT_MAX_BYTES = 262_144          # 256 KiB of returned text
 MAX_MAX_BYTES = 2 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 READ_CHUNK = 1024 * 1024
+FRAME_CACHE_VERSION = 1
+FRAME_CACHE_MAX_ENTRIES = 32
+
+_FRAME_CACHE: dict[str, dict[str, Any]] = {}
+_FRAME_CACHE_LOCK = threading.Lock()
 
 
 class ReadError(Exception):
@@ -96,6 +113,192 @@ def _decompress(path: Path) -> tuple[str, int, int, str]:
                                 f"decompressed log exceeds {MAX_DECOMPRESSED_BYTES} bytes")
             chunks.append(chunk)
     return b"".join(chunks).decode("utf-8", errors="ignore"), len(raw), total, "zstd-frames"
+
+
+# ---- frame index ------------------------------------------------------------
+
+def _frame_cache_key(path: Path, stat: os.stat_result) -> str:
+    return f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+
+
+def _frame_cache_file(cache_dir: Path, key: str) -> Path:
+    return Path(cache_dir) / (hashlib.sha256(key.encode("utf-8")).hexdigest()[:24] + ".json")
+
+
+def _remember_frame_index(key: str, index: dict[str, Any]) -> None:
+    with _FRAME_CACHE_LOCK:
+        _FRAME_CACHE[key] = index
+        while len(_FRAME_CACHE) > FRAME_CACHE_MAX_ENTRIES:
+            _FRAME_CACHE.pop(next(iter(_FRAME_CACHE)))
+
+
+def _load_frame_index(path: Path, stat: os.stat_result,
+                      cache_dir: Path | None = None) -> tuple[dict[str, Any] | None, bool]:
+    """Return (index, fromCache). Cache file only stores offsets/counts."""
+    key = _frame_cache_key(path, stat)
+    with _FRAME_CACHE_LOCK:
+        cached = _FRAME_CACHE.get(key)
+    if cached is not None:
+        return cached, True
+    if cache_dir is not None:
+        cache_file = _frame_cache_file(cache_dir, key)
+        try:
+            doc = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if (isinstance(doc, dict) and doc.get("version") == FRAME_CACHE_VERSION
+                and doc.get("path") == str(path)
+                and doc.get("size") == stat.st_size
+                and doc.get("mtimeNs") == stat.st_mtime_ns
+                and isinstance(doc.get("frames"), list)):
+            _remember_frame_index(key, doc)
+            return doc, True
+    return None, False
+
+
+def _save_frame_index(path: Path, stat: os.stat_result, index: dict[str, Any],
+                      cache_dir: Path | None = None) -> None:
+    key = _frame_cache_key(path, stat)
+    _remember_frame_index(key, index)
+    if cache_dir is None:
+        return
+    try:
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        target = _frame_cache_file(Path(cache_dir), key)
+        temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        temp.write_text(json.dumps(index, ensure_ascii=False, separators=(",", ":")),
+                        encoding="utf-8")
+        os.replace(temp, target)
+    except OSError:
+        pass
+
+
+def _consume_lines(payload: bytes) -> tuple[list[Any], bytes]:
+    """Split complete lines from ``payload``; return (events, remainder)."""
+    events: list[Any] = []
+    lines = payload.split(b"\n")
+    remainder = lines.pop()
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            events.append(None)
+            continue
+        events.append(event)
+    return events, remainder
+
+
+def _build_frame_index(path: Path, raw: bytes, stat: os.stat_result) -> dict[str, Any]:
+    """Decompress every frame once and store offsets/counts (no text)."""
+    if _zstd is None:
+        raise ReadError("zstd_unavailable",
+                        "zstandard is not installed; cannot read compressed session log")
+    decompressor = _zstd.ZstdDecompressor()
+    view = memoryview(raw)
+    offset = 0
+    total_out = 0
+    total_events = 0
+    bad_lines = 0
+    histogram: Counter[str] = Counter()
+    first_time: int | None = None
+    last_time: int | None = None
+    frames: list[dict[str, Any]] = []
+    pending = b""
+    while offset < len(raw):
+        obj = decompressor.decompressobj()
+        try:
+            output = obj.decompress(view[offset:])
+        except Exception as error:  # zstd frame error
+            raise ReadError("read_error", f"could not decompress zstd frame: {error}") from error
+        if not obj.eof:
+            raise ReadError("read_error", "zstd frame did not terminate cleanly")
+        chunk = view[offset:]
+        used = len(chunk) - len(obj.unused_data)
+        if used <= 0:
+            raise ReadError("read_error", "zstd frame made no progress")
+        total_out += len(output)
+        if total_out > MAX_DECOMPRESSED_BYTES:
+            raise ReadError("log_too_large",
+                            f"decompressed log exceeds {MAX_DECOMPRESSED_BYTES} bytes")
+        clean_start = pending == b""
+        pending += output
+        frame_events, pending = _consume_lines(pending)
+        frame_types: Counter[str] = Counter()
+        for event in frame_events:
+            if not isinstance(event, dict):
+                bad_lines += 1
+                continue
+            event_type = str(event.get("type", "?"))
+            frame_types[event_type] += 1
+            histogram[event_type] += 1
+            total_events += 1
+            timestamp = event.get("time")
+            if isinstance(timestamp, int):
+                first_time = timestamp if first_time is None else min(first_time, timestamp)
+                last_time = timestamp if last_time is None else max(last_time, timestamp)
+        frames.append({
+            "off": offset,
+            "comp": used,
+            "out": len(output),
+            "clean": clean_start,
+            "events": sum(frame_types.values()),
+            "types": dict(frame_types),
+        })
+        offset += used
+    if pending.strip():
+        # A final line without trailing newline is parsed like splitlines().
+        try:
+            event = json.loads(pending)
+        except ValueError:
+            event = None
+        if isinstance(event, dict):
+            event_type = str(event.get("type", "?"))
+            histogram[event_type] += 1
+            total_events += 1
+            timestamp = event.get("time")
+            if isinstance(timestamp, int):
+                first_time = timestamp if first_time is None else min(first_time, timestamp)
+                last_time = timestamp if last_time is None else max(last_time, timestamp)
+            if frames:
+                frames[-1]["events"] += 1
+                types = frames[-1]["types"]
+                types[event_type] = types.get(event_type, 0) + 1
+            else:
+                frames.append({"off": 0, "comp": len(raw), "out": len(pending),
+                               "clean": True, "events": 1, "types": {event_type: 1}})
+        else:
+            bad_lines += 1
+    return {
+        "version": FRAME_CACHE_VERSION,
+        "path": str(path),
+        "size": stat.st_size,
+        "mtimeNs": stat.st_mtime_ns,
+        "encoding": "zstd-frames",
+        "compressedBytes": len(raw),
+        "decompressedBytes": total_out,
+        "totalEvents": total_events,
+        "badLines": bad_lines,
+        "typeHistogram": dict(histogram.most_common()),
+        "firstTime": first_time,
+        "lastTime": last_time,
+        "frames": frames,
+    }
+
+
+def _frame_matched_count(frame: dict[str, Any], wanted_types: set[str] | None) -> int:
+    types = frame.get("types") or {}
+    if wanted_types is None:
+        return sum(int(value) for value in types.values())
+    return sum(int(types.get(event_type, 0)) for event_type in wanted_types)
+
+
+def _total_matched(index: dict[str, Any], wanted_types: set[str] | None) -> int:
+    if wanted_types is None:
+        return int(index.get("totalEvents", 0))
+    histogram = index.get("typeHistogram") or {}
+    return sum(int(histogram.get(event_type, 0)) for event_type in wanted_types)
 
 
 def _content_parts(event: dict[str, Any]) -> list[Any]:
@@ -193,6 +396,7 @@ def read_session_log(
     max_bytes: Any = DEFAULT_MAX_BYTES,
     include_reasoning: bool = False,
     include_trash: bool = False,
+    cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read bounded events from one session log. Pure read; raises ReadError."""
     if scope not in SCOPES:
@@ -213,39 +417,73 @@ def read_session_log(
         raise ReadError("no_session_log", "no session log for this id" + hint)
     path, location = found
     try:
-        text, compressed, decompressed, encoding = _decompress(path)
-    except ReadError:
-        raise
-    except (OSError, ValueError) as error:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+        stat = path.stat()
+    except OSError as error:
         raise ReadError("read_error", f"could not read session log: {error}") from error
 
-    events: list[dict[str, Any]] = []
-    histogram: Counter[str] = Counter()
-    bad_lines = 0
-    first_time: int | None = None
-    last_time: int | None = None
-    for line in text.splitlines():
-        if not line.strip():
-            continue
+    frame_index: dict[str, Any] | None = None
+    index_cached = False
+    frames_decompressed = 0
+    jsonl_events: list[dict[str, Any]] | None = None
+    if magic == ZSTD_MAGIC:
+        if _zstd is None:
+            raise ReadError("zstd_unavailable",
+                            "zstandard is not installed; cannot read compressed session log")
         try:
-            event = json.loads(line)
-        except ValueError:
-            bad_lines += 1
-            continue
-        if not isinstance(event, dict):
-            bad_lines += 1
-            continue
-        event_type = str(event.get("type", "?"))
-        histogram[event_type] += 1
-        timestamp = event.get("time")
-        if isinstance(timestamp, int):
-            first_time = timestamp if first_time is None else min(first_time, timestamp)
-            last_time = timestamp if last_time is None else max(last_time, timestamp)
-        events.append(event)
-
-    matched = [event for event in events
-               if wanted_types is None or str(event.get("type", "?")) in wanted_types]
-    total_matched = len(matched)
+            frame_index, index_cached = _load_frame_index(path, stat, cache_dir)
+            if frame_index is None:
+                raw = path.read_bytes()
+                frame_index = _build_frame_index(path, raw, stat)
+                _save_frame_index(path, stat, frame_index, cache_dir)
+        except ReadError:
+            raise
+        except Exception as error:
+            raise ReadError("read_error", f"could not read session log: {error}") from error
+        encoding = "zstd-frames"
+        compressed = int(frame_index["compressedBytes"])
+        decompressed = int(frame_index["decompressedBytes"])
+        histogram = Counter(frame_index.get("typeHistogram") or {})
+        bad_lines = int(frame_index.get("badLines", 0))
+        total_events = int(frame_index.get("totalEvents", 0))
+        first_time = frame_index.get("firstTime")
+        last_time = frame_index.get("lastTime")
+        total_matched = _total_matched(frame_index, wanted_types)
+    else:
+        try:
+            text, compressed, decompressed, encoding = _decompress(path)
+        except ReadError:
+            raise
+        except (OSError, ValueError) as error:
+            raise ReadError("read_error", f"could not read session log: {error}") from error
+        jsonl_events = []
+        histogram = Counter()
+        bad_lines = 0
+        first_time = None
+        last_time = None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                bad_lines += 1
+                continue
+            if not isinstance(event, dict):
+                bad_lines += 1
+                continue
+            event_type = str(event.get("type", "?"))
+            histogram[event_type] += 1
+            timestamp = event.get("time")
+            if isinstance(timestamp, int):
+                first_time = timestamp if first_time is None else min(first_time, timestamp)
+                last_time = timestamp if last_time is None else max(last_time, timestamp)
+            jsonl_events.append(event)
+        total_events = len(jsonl_events)
+        matched = [event for event in jsonl_events
+                   if wanted_types is None or str(event.get("type", "?")) in wanted_types]
+        total_matched = len(matched)
 
     result: dict[str, Any] = {
         "sessionId": session_id,
@@ -255,7 +493,7 @@ def read_session_log(
         "encoding": encoding,
         "compressedBytes": compressed,
         "decompressedBytes": decompressed,
-        "totalEvents": len(events),
+        "totalEvents": total_events,
         "badLines": bad_lines,
         "matchedEvents": total_matched,
         "scope": scope,
@@ -271,26 +509,129 @@ def read_session_log(
     }
     if scope == "summary":
         result["turns"] = histogram.get("turn/start", 0)
+        result["frameIndex"] = {
+            "total": len(frame_index.get("frames", [])) if frame_index else 1,
+            "decompressed": 0 if frame_index else 1,
+            "cached": index_cached,
+        }
         return result
 
     used = 0
     selected: list[dict[str, Any]] = []
     truncated: str | None = None
-    for event in matched[start:]:
-        if len(selected) >= cap:
-            truncated = "limit"
-            result["hasMore"] = True
-            break
-        row = compact_event(event, include_reasoning=include_reasoning)
-        cost = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
-        if used + cost > byte_cap:
-            truncated = "maxBytes"
-            result["hasMore"] = True
-            break
-        used += cost
-        selected.append(row)
+    has_more = False
+
+    if frame_index is not None:
+        frames = frame_index.get("frames") or []
+        if start < total_matched and frames:
+            matched_before = 0
+            start_frame = len(frames)
+            for index, frame in enumerate(frames):
+                count = _frame_matched_count(frame, wanted_types)
+                if matched_before + count > start:
+                    start_frame = index
+                    break
+                matched_before += count
+            if start_frame < len(frames):
+                # A frame may begin mid-line; include preceding frames until
+                # a clean line boundary so the first event parses intact.
+                while start_frame > 0 and not frames[start_frame].get("clean", True):
+                    start_frame -= 1
+                    matched_before -= _frame_matched_count(frames[start_frame], wanted_types)
+                skip = max(0, start - matched_before)
+                decompressor = _zstd.ZstdDecompressor()
+                pending = b""
+                stopped = False
+                with path.open("rb") as handle:
+                    for frame_idx in range(start_frame, len(frames)):
+                        frame = frames[frame_idx]
+                        handle.seek(int(frame["off"]))
+                        chunk = handle.read(int(frame["comp"]))
+                        obj = decompressor.decompressobj()
+                        output = obj.decompress(chunk)
+                        frames_decompressed += 1
+                        if not obj.eof:
+                            raise ReadError("read_error", "zstd frame did not terminate cleanly")
+                        pending += output
+                        lines = pending.split(b"\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            if not line.strip():
+                                continue
+                            try:
+                                event = json.loads(line)
+                            except ValueError:
+                                continue
+                            if not isinstance(event, dict):
+                                continue
+                            if wanted_types is not None and str(event.get("type", "?")) not in wanted_types:
+                                continue
+                            if skip > 0:
+                                skip -= 1
+                                continue
+                            if len(selected) >= cap:
+                                truncated = "limit"
+                                has_more = True
+                                stopped = True
+                                break
+                            row = compact_event(event, include_reasoning=include_reasoning)
+                            cost = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+                            if used + cost > byte_cap:
+                                truncated = "maxBytes"
+                                has_more = True
+                                stopped = True
+                                break
+                            used += cost
+                            selected.append(row)
+                        if stopped:
+                            break
+                    if not stopped and pending.strip():
+                        try:
+                            event = json.loads(pending)
+                        except ValueError:
+                            event = None
+                        if isinstance(event, dict) and (
+                                wanted_types is None
+                                or str(event.get("type", "?")) in wanted_types):
+                            if skip > 0:
+                                skip -= 1
+                            elif len(selected) >= cap:
+                                truncated = "limit"
+                                has_more = True
+                            else:
+                                row = compact_event(event, include_reasoning=include_reasoning)
+                                cost = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+                                if used + cost > byte_cap:
+                                    truncated = "maxBytes"
+                                    has_more = True
+                                else:
+                                    used += cost
+                                    selected.append(row)
+    else:
+        matched = [event for event in (jsonl_events or [])
+                   if wanted_types is None or str(event.get("type", "?")) in wanted_types]
+        for event in matched[start:]:
+            if len(selected) >= cap:
+                truncated = "limit"
+                has_more = True
+                break
+            row = compact_event(event, include_reasoning=include_reasoning)
+            cost = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+            if used + cost > byte_cap:
+                truncated = "maxBytes"
+                has_more = True
+                break
+            used += cost
+            selected.append(row)
+
     result["events"] = selected
     result["returned"] = len(selected)
     result["truncatedBy"] = truncated
+    result["hasMore"] = has_more
     result["returnedBytes"] = used
+    result["frameIndex"] = {
+        "total": len(frame_index.get("frames", [])) if frame_index else 1,
+        "decompressed": frames_decompressed if frame_index else 1,
+        "cached": index_cached,
+    }
     return result

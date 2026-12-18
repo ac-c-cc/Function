@@ -141,6 +141,43 @@ class ReadDriverTests(unittest.TestCase):
             self.log.read_bytes(), max_output_size=8 * 1024 * 1024)
         self.assertEqual(len(first_frame.decode("utf-8").strip().splitlines()), 1)
 
+    @unittest.skipUnless(_zstd, "zstandard not installed")
+    def test_frame_index_tail_read_and_cache_invalidation(self) -> None:
+        rows = [event(index, "user/message", f"secret-{index}") for index in range(40)]
+        write_zstd_frames(self.log, rows)
+        cache_dir = self.root / "frame-cache"
+        summary = read_session_log(self.dsh_home, SID, scope="summary", cache_dir=cache_dir)
+        self.assertEqual(summary["totalEvents"], 40)
+        self.assertEqual(summary["frameIndex"]["decompressed"], 0)
+        self.assertFalse(summary["frameIndex"]["cached"])
+        cache_files = list(cache_dir.glob("*.json"))
+        self.assertEqual(len(cache_files), 1)
+        self.assertNotIn("secret", cache_files[0].read_text(encoding="utf-8"))
+        tail = read_session_log(self.dsh_home, SID, limit=2, offset=38, cache_dir=cache_dir)
+        self.assertEqual([row["text"] for row in tail["events"]], ["secret-38", "secret-39"])
+        self.assertTrue(tail["frameIndex"]["cached"])
+        self.assertLess(tail["frameIndex"]["decompressed"], 40)
+        self.assertLessEqual(tail["frameIndex"]["decompressed"], 3)
+        summary_again = read_session_log(self.dsh_home, SID, scope="summary",
+                                         cache_dir=cache_dir)
+        self.assertTrue(summary_again["frameIndex"]["cached"])
+        rows.append(event(40, "user/message", "secret-40"))
+        write_zstd_frames(self.log, rows)
+        summary_new = read_session_log(self.dsh_home, SID, scope="summary",
+                                       cache_dir=cache_dir)
+        self.assertEqual(summary_new["totalEvents"], 41)
+        self.assertFalse(summary_new["frameIndex"]["cached"])
+
+    @unittest.skipUnless(_zstd, "zstandard not installed")
+    def test_frame_index_handles_line_split_across_frames(self) -> None:
+        line = (json.dumps(event(0, "user/message", "跨帧文本"), ensure_ascii=False)
+                + "\n").encode("utf-8")
+        compressor = _zstd.ZstdCompressor()
+        self.log.write_bytes(compressor.compress(line[:12]) + compressor.compress(line[12:]))
+        result = read_session_log(self.dsh_home, SID, cache_dir=self.root / "frame-cache")
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual(result["events"][0]["text"], "跨帧文本")
+
     def test_trash_session_is_readable_via_bridge(self) -> None:
         self.log.unlink()
         trash = self.dsh_home / "trash" / f"{SID}-20261213-134934"

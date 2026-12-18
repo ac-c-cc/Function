@@ -228,8 +228,28 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - `/v2/search` 审计不再落原始查询，只记 `queryLength` + 以 full token 为密钥的 `queryHmac`（16 hex）。
 - `/health` 只保留 `database.enabled`/`database.stale` 全局状态；详细计数、时间戳、索引体积在已鉴权并按 token 作用域过滤的 `/v2/database/status`。
 
+### 阶段 3：快照绑定游标、DSH 帧索引与适配器契约
+
+- **快照绑定游标**（`server.py`）：
+  - `read`（DSH v1 与 cross-agent）响应新增 `snapshotId`、`cacheVersion`、`nextCursor`；`nextCursor` 仅在 `hasMore` 时非空，编码 `{v, snapshot, offset, order}`（base64url）。
+  - 请求 `action.cursor` 可续读；`head`/`tail` 均按游标记录的 `offset/order` 继续（tail 用于向更旧事件翻页）。
+  - 快照身份：DSH 用 `log 路径 + size + mtime_ns`；cross-agent 用 `agent + canonicalId + partsFingerprint`（源读与缓存写一致，缓存更新后旧游标失效）。
+  - 游标损坏 → `warnings` 含 `invalid_cursor`；快照已变 → `cursor_stale`，忽略游标并从起点/调用方 offset 重读；详细数据仍可由调用方决定是否重试。
+- **DSH zstd 帧索引**（`read_driver.py`）：
+  - 实测确认帧与事件并非 1:1（生产会话 210 帧 / 440 事件），原“一帧一事件”注释已更正。
+  - `read_session_log(..., cache_dir=...)` 构建派生帧索引（每帧 offset/compressedLen/decompressedLen/是否行首边界/事件类型计数），缓存在 `<bridge>/dsh-frame-cache/<hash>.json`（仅偏移、计数、时间戳，不含事件正文；路径/大小/mtime 变化自动重建；内存 LRU 32 条）。
+  - `scope=summary` 直接用索引元数据，不解压任何帧；`events/messages` 按匹配事件范围定位起始帧并只解压所需帧（含跨帧拆行处理：起始帧回溯到行边界），尾部读取只触及尾部帧。
+  - 生产会话实测：首次构建索引约 26ms（210 帧）；之后 summary 0 帧解压；读取最后一条消息仅解压 2 帧、约 2ms。
+  - 响应新增 `frameIndex: {total, decompressed, cached}`。
+- **适配器契约测试**（`tests/test_adapter_contracts.py`，5 项）：WorkBuddy/CodeBuddy 本地 NDJSON（`input_text`/`output_text`）、Trae 本地日摘要（turn-summary）、DSH zstd 多帧（跨帧拆行 + 投影元数据）、Orca metadata-only、Trae/WorkBuddy 云端快照（`index.json` + `.jsonl`）均用脱敏最小 fixture 覆盖。
+
+### 阶段 4 剩余：云端重试
+
+- Trae / WorkBuddy 的 `_get_json` 对 HTTP `429/500/502/503/504` 重试 3 次，退避 0.5s/1s（优先遵守 `Retry-After`，单次上限 2s）；401/403 仍直接归类 `token_expired`，网络异常仍立即归类 `network`。
+- 云端同步保持顺序执行（并发度为 1），不会并发压测云端接口。
+
 ### 实测（2026-12-18 生产库）
 
 - 重新 `--ingest-now` + `force_body=True`：108 条记录（dsh 45、workbuddy 19、codebuddy 3、trae 29、orca 12）；覆盖报告（`scripts/eval_search.py --database E:\function\bridge\database`）：72 个可检索正文（66.7%）、36 个 metadata-only——dsh 24/45、workbuddy 18/19、codebuddy 1/3、trae 29/29、orca 0/12。
 - 生产 `search.db` 已生成（约 27MB，72 行），`/v2/database/status` 的 `searchIndex` 可见；`eval_search.py` fixture 指标与无答案误报保持通过。
-- 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项；云端防误删新增 5 项；全量单测 156 项通过。
+- 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项、`tests/test_adapter_contracts.py` 5 项、`tests/test_cursor.py` 2 项；read_driver 新增帧索引 2 项；云端防误删新增 5 项、429 重试 1 项；全量单测 166 项通过。

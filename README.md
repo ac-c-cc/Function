@@ -101,9 +101,11 @@ FUNCTION_BRIDGE_AGENT_TOKENS    per-agent 只读 token，格式 "trae=tokenA,orc
 | 只刷新一次库 | `ingest-now.cmd` | `--ingest-now --trae-cloud-import`：约 1–2 秒灌完即退出，不起服务、不需要 token |
 | 让运行中的服务退出 | `stop-bridge.cmd` | 调 `POST /v2/shutdown`（需 full token）→ 收尾入库后退出 |
 
-**过期提示**：`/health`、`/v2/database/status`、`/v2/search` 和 cross-agent `read` 带 `stale` / `databaseStale` / `staleHint`；`client health` 与 `client db-status` 在库超过 `--stale-after-hours`（默认 6h）未刷新时向 stderr 打 WARNING。看到提示按需跑 `ingest-now.cmd` 或 `client ingest`，不引入后台轮询。
+**过期提示**：`/health` 只返回全局 `database.enabled` / `database.stale`；详细新鲜度（`lastIngestAt`、`staleHint`、索引体积）在已鉴权的 `/v2/database/status`。`/v2/search` 和 cross-agent `read` 带 `databaseStale` / `staleHint`；`client health` 与 `client db-status` 在库超过 `--stale-after-hours`（默认 6h）未刷新时向 stderr 打 WARNING。看到提示按需跑 `ingest-now.cmd` 或 `client ingest`，不引入后台轮询。
 
 **建库内容**：DB 现在缓存 NDJSON agents 的正文、**DSH 的文本事件**（仅用于全文检索，`kind=dsh-text-events`，读仍走 v1 `read_driver`）、以及 **Orca 元数据**（`agent-session-domain.db` 只读；Orca 消息正文由 provider 持有，未暴露，故 fidelity=metadata）。
+
+**读取与检索**：`read` 响应带 `snapshotId`、`cacheVersion` 与 `nextCursor`（绑定快照身份；`head`/`tail` 分页可用 `cursor` 续读，快照变化时返回 `cursor_stale` 警告并重新从起点读）。DSH zstd 日志使用 `<bridge>/dsh-frame-cache` 中的派生帧索引（按路径/大小/mtime 失效；summary 不解压，事件窗口只解压所需帧；索引不含正文）。`/v2/search` 使用多通道 RRF 排序与派生 FTS5 索引（`searchBackend=sqlite-fts5|json-scan`，旧 `terms`/`matches`/`score` 语义不变），离线评测用 `python scripts/eval_search.py --mode both`，FTS5 体积/延迟对比用 `python scripts/fts5_spike.py`。
 
 ## 客户端示例
 

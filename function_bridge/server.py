@@ -13,6 +13,7 @@ Security model follows the DeepSeek review:
 from __future__ import annotations
 
 import argparse
+import base64
 import difflib
 import hashlib
 import hmac
@@ -32,7 +33,7 @@ from urllib.parse import parse_qs, urlparse
 
 try:  # package import (`python -m function_bridge.server`)
     from .submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
-    from .read_driver import ReadError, read_session_log
+    from .read_driver import ReadError, find_log, read_session_log
     from .session_index import (
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
     )
@@ -51,7 +52,7 @@ try:  # package import (`python -m function_bridge.server`)
     )
 except ImportError:  # direct script execution (`python function_bridge/server.py`)
     from submit_driver import DEFAULT_TTL_MS, SubmitDriver, default_inject_dir
-    from read_driver import ReadError, read_session_log
+    from read_driver import ReadError, find_log, read_session_log
     from session_index import (
         AGENT_IDS, SessionIndex, canonical_id, fidelity_rank, id_matches,
     )
@@ -198,6 +199,36 @@ def score_field(query: str, value: str) -> float:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _snapshot_id(*parts: Any) -> str:
+    payload = "\x1f".join(str(part) for part in parts)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _encode_cursor(snapshot_id: str, offset: int, order: str) -> str:
+    payload = {"v": 1, "snapshot": snapshot_id, "offset": int(offset), "order": order}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(token: Any) -> dict[str, Any] | None:
+    if not isinstance(token, str) or not token:
+        return None
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("v") != 1:
+        return None
+    snapshot = payload.get("snapshot")
+    offset = payload.get("offset")
+    order = payload.get("order")
+    if (not isinstance(snapshot, str) or not isinstance(offset, int)
+            or offset < 0 or order not in {"head", "tail"}):
+        return None
+    return payload
 
 
 class Bridge:
@@ -594,6 +625,28 @@ class Bridge:
                          or (rows[0]["sessionId"] if rows else ""))
         if not session_id:
             return "failed", {"error": "bad_request", "message": "read needs a sessionId or a unique resolve"}
+        include_trash = bool(action.get("includeTrash"))
+        warnings: list[str] = []
+        offset_value = action.get("offset")
+        cursor_token = action.get("cursor")
+        if cursor_token:
+            cursor = _decode_cursor(cursor_token)
+            if cursor is None:
+                warnings.append("invalid_cursor")
+            else:
+                found = find_log(self.dsh_home, session_id, include_trash=include_trash)
+                pre_snapshot = None
+                if found is not None:
+                    try:
+                        stat = found[0].stat()
+                        pre_snapshot = _snapshot_id("dsh", str(found[0]), stat.st_size,
+                                                    stat.st_mtime_ns)
+                    except OSError:
+                        pre_snapshot = None
+                if pre_snapshot is None or pre_snapshot != cursor["snapshot"]:
+                    warnings.append("cursor_stale")
+                else:
+                    offset_value = cursor["offset"]
         try:
             result = read_session_log(
                 self.dsh_home,
@@ -601,13 +654,31 @@ class Bridge:
                 scope=action.get("scope", "messages"),
                 types=action.get("types"),
                 limit=action.get("limit"),
-                offset=action.get("offset"),
+                offset=offset_value,
                 max_bytes=action.get("maxBytes"),
                 include_reasoning=bool(action.get("includeReasoning")),
-                include_trash=bool(action.get("includeTrash")),
+                include_trash=include_trash,
+                cache_dir=self.root / "dsh-frame-cache",
             )
         except ReadError as error:
             return "failed", {"error": error.code, "message": error.message}
+        snapshot_id = _snapshot_id("dsh", result.get("log"), result.get("compressedBytes"),
+                                   result.get("decompressedBytes"))
+        try:
+            stat = Path(str(result.get("log"))).stat()
+            snapshot_id = _snapshot_id("dsh", str(result.get("log")), stat.st_size,
+                                       stat.st_mtime_ns)
+        except OSError:
+            pass
+        result["snapshotId"] = snapshot_id
+        result["cacheVersion"] = None
+        result["nextCursor"] = (
+            _encode_cursor(snapshot_id,
+                           int(result.get("offset", 0)) + int(result.get("returned", 0)),
+                           "head")
+            if result.get("hasMore") else None
+        )
+        result["warnings"] = warnings
         if redact:
             redacted_events, redacted_count = redact_events(result.get("events") or [])
             result["events"] = redacted_events
@@ -680,6 +751,10 @@ class Bridge:
         order = str(action.get("order", "head")).lower()
         if order not in {"head", "tail"}:
             order = "head"
+        cursor_token = action.get("cursor")
+        cursor = _decode_cursor(cursor_token) if cursor_token else None
+        if cursor_token and cursor is None:
+            warnings.append("invalid_cursor")
 
         # Database first. A hit is pure: no source stat, no source read, no
         # write. A miss reads the source and immediately writes that session
@@ -719,6 +794,21 @@ class Bridge:
         if record.fidelity == "turn-summary":
             warnings.append("summary_only_no_raw_messages")
 
+        if cached is not None:
+            parts_fingerprint = cached.get("partsFingerprint")
+        else:
+            parts_fingerprint = [[part.size, part.mtime_ns, part.ctime_ns, part.location]
+                                 for part in record.parts]
+        snapshot_id = _snapshot_id(
+            "cross", agent, record.canonical_id,
+            json.dumps(parts_fingerprint or [], sort_keys=True, ensure_ascii=False))
+        if cursor is not None:
+            if cursor["snapshot"] != snapshot_id:
+                warnings.append("cursor_stale")
+            else:
+                offset = cursor["offset"]
+                order = cursor["order"]
+
         if order == "tail":
             start = max(0, len(events) - offset - limit)
             end = max(0, len(events) - offset)
@@ -754,6 +844,12 @@ class Bridge:
             "scannedBytes": scanned,
             "hasMore": truncated_by is not None,
             "truncatedBy": truncated_by,
+            "snapshotId": snapshot_id,
+            "cacheVersion": cached_at,
+            "nextCursor": (
+                _encode_cursor(snapshot_id, offset + len(window), order)
+                if truncated_by is not None else None
+            ),
             "partialLastLine": partial_last_line,
             "warnings": warnings,
             "redacted": redacted_count,

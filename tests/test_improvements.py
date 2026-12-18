@@ -1,6 +1,7 @@
 """Tests for the 2026-12-18 hardening: staleness, search, redaction,
 per-agent tokens, DSH text cache, Orca adapter, log rotation, cloud errors."""
 
+import io
 import json
 import os
 import sqlite3
@@ -313,6 +314,28 @@ class CloudErrorTests(unittest.TestCase):
             with self.assertRaises(CloudError) as ctx:
                 _get_json("http://x", "token", 1.0)
             self.assertEqual(ctx.exception.code, "network")
+
+    def test_retries_429_then_succeeds(self):
+        error = urllib.error.HTTPError("http://x", 429, "busy", {"Retry-After": "0"},
+                                       io.BytesIO(b"busy"))
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"code": 0, "data": []}).encode()
+
+        with mock.patch.object(urllib.request, "urlopen",
+                               side_effect=[error, Resp()]) as urlopen, \
+                mock.patch("time.sleep") as sleep:
+            doc = _get_json("http://x", "token", 1.0)
+        self.assertEqual(doc["code"], 0)
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once()
 
     def test_api_code_401_is_token_expired(self):
         class Resp:
