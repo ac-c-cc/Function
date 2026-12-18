@@ -42,6 +42,7 @@ try:  # package import (`python -m function_bridge.server`)
         normalise_event,
     )
     from .trae_cloud import sync_trae_cloud
+    from .workbuddy_cloud import sync_workbuddy_cloud
     from .redact import redact_events, redact_text
     from .local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
@@ -60,6 +61,7 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
         normalise_event,
     )
     from trae_cloud import sync_trae_cloud
+    from workbuddy_cloud import sync_workbuddy_cloud
     from redact import redact_events, redact_text
     from local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
@@ -1276,6 +1278,8 @@ def main() -> int:
                         help="disable the agent-launch watcher (manual ingest only)")
     parser.add_argument("--trae-cloud-import", action="store_true",
                         help="sync Trae CN cloud sessions into <database>/trae/cloud before ingest")
+    parser.add_argument("--workbuddy-cloud-import", action="store_true",
+                        help="sync WorkBuddy cloud conversations into <database>/workbuddy/cloud before ingest")
     parser.add_argument("--ingest-now", action="store_true",
                         help="run one bulk ingest and exit (no HTTP server, no token needed)")
     parser.add_argument("--exit-ingest-timeout", type=float, default=5.0,
@@ -1301,12 +1305,35 @@ def main() -> int:
                            stale_after=max(0.0, args.stale_after_hours) * 3600.0,
                            log_max_bytes=int(max(0.0, args.log_max_mb) * 1024 * 1024))
         db.ensure_layout()
-        cloud_dir = db.root / "trae" / "cloud"
-        session_index.trae_cloud_dir = cloud_dir
-        cloud_enabled = args.trae_cloud_import or os.environ.get(
-            "FUNCTION_BRIDGE_TRAE_CLOUD", "").strip().lower() in {"1", "true", "yes"}
-        if cloud_enabled:
-            db.cloud_sync = lambda: sync_trae_cloud(cloud_dir)
+        trae_cloud_dir = db.root / "trae" / "cloud"
+        session_index.trae_cloud_dir = trae_cloud_dir
+        workbuddy_cloud_dir = db.root / "workbuddy" / "cloud"
+        session_index.workbuddy_cloud_dir = workbuddy_cloud_dir
+        cloud_flags = {
+            "trae": args.trae_cloud_import or os.environ.get(
+                "FUNCTION_BRIDGE_TRAE_CLOUD", "").strip().lower() in {"1", "true", "yes"},
+            "workbuddy": args.workbuddy_cloud_import or os.environ.get(
+                "FUNCTION_BRIDGE_WORKBUDDY_CLOUD", "").strip().lower() in {"1", "true", "yes"},
+        }
+        enabled_clouds = [name for name, enabled in cloud_flags.items() if enabled]
+        if len(enabled_clouds) == 1:
+            only = enabled_clouds[0]
+            if only == "trae":
+                db.cloud_sync = lambda: sync_trae_cloud(trae_cloud_dir)
+            else:
+                db.cloud_sync = lambda: sync_workbuddy_cloud(workbuddy_cloud_dir)
+        elif len(enabled_clouds) > 1:
+            def _sync_all_clouds() -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                syncs = {"trae": lambda: sync_trae_cloud(trae_cloud_dir),
+                         "workbuddy": lambda: sync_workbuddy_cloud(workbuddy_cloud_dir)}
+                for name in enabled_clouds:
+                    try:
+                        result[name] = syncs[name]()
+                    except Exception as error:
+                        result[name] = {"error": f"{type(error).__name__}: {error}"}
+                return result
+            db.cloud_sync = _sync_all_clouds
         if not db.load_into_index() and session_index.path.is_file():
             # Lossless migration from the old single-file snapshot.
             session_index.load()

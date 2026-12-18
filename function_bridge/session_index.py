@@ -34,7 +34,8 @@ from typing import Any, Callable, Iterable
 
 ID_PATTERNS: dict[str, re.Pattern[str]] = {
     "dsh": re.compile(r"^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I),
-    "workbuddy": re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I),
+    # Local sessions are UUIDs; WorkBuddy cloud conversations use numeric ids.
+    "workbuddy": re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9]{10,24})$", re.I),
     "codebuddy": re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I),
     "trae": re.compile(r"^[0-9a-f]{24}$", re.I),
     "orca": re.compile(r"^[0-9a-f\-]{8,64}$", re.I),
@@ -430,6 +431,52 @@ def enumerate_trae_cloud(cloud_dir: Path) -> list[SessionRecord]:
     return out
 
 
+# ---- WORKBUDDY cloud snapshot adapter ---------------------------------------
+
+def enumerate_workbuddy_cloud(cloud_dir: Path) -> list[SessionRecord]:
+    """Enumerate bridge-owned WorkBuddy cloud snapshots (workbuddy_cloud.py)."""
+    cloud_dir = Path(cloud_dir)
+    index_path = cloud_dir / "index.json"
+    if not index_path.is_file():
+        return []
+    try:
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    sessions = doc.get("sessions") if isinstance(doc, dict) else None
+    if not isinstance(sessions, dict):
+        return []
+    out: list[SessionRecord] = []
+    for sid, meta in sessions.items():
+        if not isinstance(meta, dict) or not id_matches("workbuddy", str(sid)):
+            continue
+        snapshot = cloud_dir / f"{sid}.jsonl"
+        if not snapshot.is_file():
+            continue
+        part = _part(snapshot, "primary")
+        cid = canonical_id("workbuddy", str(sid))
+        fidelity = "full" if part.size > 0 else "metadata"
+        out.append(SessionRecord(
+            agent="workbuddy",
+            canonical_id=cid,
+            alias_ids=aliases("workbuddy", cid),
+            title=meta.get("title"),
+            workspace=meta.get("workspace"),
+            created_at=meta.get("createdAt"),
+            updated_at=meta.get("updatedAt"),
+            message_count=meta.get("messageCount"),
+            fidelity=fidelity,
+            body_available=part.size > 0,
+            readable_fields=["title", "workspace", "messages"] if part.size > 0 else ["title"],
+            supported_scopes=list(SUPPORTED_SCOPES.get(fidelity, ())),
+            state="active" if part.size > 0 else "unreadable",
+            degraded=False,
+            primary_location=str(snapshot),
+            parts=[part],
+        ))
+    return out
+
+
 # ---- DSH adapter (bespoke: zstd + projection) -------------------------------
 
 def enumerate_dsh(home: Path) -> list[SessionRecord]:
@@ -603,6 +650,8 @@ class SessionIndex:
         self._tombstones: set[tuple[str, str]] = set()
         # Optional bridge-owned Trae cloud snapshot dir (<database>/trae/cloud).
         self.trae_cloud_dir: Path | None = None
+        # Optional bridge-owned WorkBuddy cloud dir (<database>/workbuddy/cloud).
+        self.workbuddy_cloud_dir: Path | None = None
         # HTTP request threads read the index while the watcher/ingest thread
         # refreshes it; every mutation and iteration goes through this lock.
         self._lock = threading.RLock()
@@ -724,6 +773,12 @@ class SessionIndex:
             merged = [cloud.pop(rec.canonical_id, rec) for rec in rows]
             merged.extend(cloud.values())
             rows = merged
+        if agent == "workbuddy" and self.workbuddy_cloud_dir is not None:
+            cloud = {rec.canonical_id: rec
+                     for rec in enumerate_workbuddy_cloud(self.workbuddy_cloud_dir)}
+            merged = [cloud.pop(rec.canonical_id, rec) for rec in rows]
+            merged.extend(cloud.values())
+            rows = merged
         return rows
 
     def save(self) -> None:
@@ -802,6 +857,6 @@ __all__ = [
     "JsonProfile", "SessionPart", "SessionRecord", "SessionIndex",
     "canonical_id", "aliases", "id_matches", "fidelity_rank",
     "SUPPORTED_SCOPES", "enumerate_json_profile", "enumerate_trae_cloud",
-    "enumerate_dsh",
+    "enumerate_workbuddy_cloud", "enumerate_dsh",
     "enumerate_orca",
 ]

@@ -76,11 +76,15 @@ python -m function_bridge.server --port 8765
 --exit-ingest-timeout   SIGINT/SIGTERM 退出收尾的总预算秒数，默认 5；0 关闭
 --ingest-now            只跑一次入库后退出（不启服务、不需 token）
 --trae-cloud-import     入库前同步 Trae CN 云端会话到 <database>/trae/cloud
+--workbuddy-cloud-import 入库前同步 WorkBuddy 云端会话到 <database>/workbuddy/cloud
 DSH_TUI_INJECT_DIR      覆盖 inject/servers.json 所在目录，默认 ~/.dsh-tui/inject
 FUNCTION_BRIDGE_DATABASE        同 --database
 FUNCTION_BRIDGE_AGENT_PROCESSES 覆盖 agent 进程名提示，格式 "agent=name,name;..."
 FUNCTION_BRIDGE_TRAE_CLOUD      设为 1/true/yes 时同 --trae-cloud-import
 FUNCTION_BRIDGE_TRAE_STORAGE    覆盖 Trae CN storage.json 路径
+FUNCTION_BRIDGE_WORKBUDDY_CLOUD 设为 1/true/yes 时同 --workbuddy-cloud-import
+FUNCTION_BRIDGE_WORKBUDDY_HOME  覆盖 WorkBuddy 主目录，默认 ~/.workbuddy
+FUNCTION_BRIDGE_WORKBUDDY_EXE   覆盖 WorkBuddy-app.exe 路径（默认自动发现运行进程/注册表）
 FUNCTION_BRIDGE_ORCA_DB         覆盖 Orca agent-session-domain.db 路径
 FUNCTION_BRIDGE_AGENT_TOKENS    per-agent 只读 token，格式 "trae=tokenA,orca=tokenB"
 ```

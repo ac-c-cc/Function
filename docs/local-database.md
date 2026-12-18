@@ -113,6 +113,17 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - 增量：`updated_at` 未变且快照存在时不重复拉取消息；同步失败只记 `cloud.error`，不影响本地入库。
 - 该导入只读 Trae 本机凭据、只写 bridge 数据库目录，不写任何 agent 自己的存储。
 
+### 7. WorkBuddy 云端会话存档
+
+本地 WorkBuddy 只保留 `~/.workbuddy/projects/*/*.jsonl`；`type=cloud` 的会话只存在账号侧（本机 SQLite 仅元数据）。启用 `--workbuddy-cloud-import`（或 `FUNCTION_BRIDGE_WORKBUDDY_CLOUD=1`）后，入库前由 `workbuddy_cloud.py` 归档到 bridge 自有的 `<database>/workbuddy/cloud/<conversationId>.jsonl` + `index.json`：
+
+- **取数**：用 WorkBuddy 桌面端登录态（`auth/workbuddy-desktop.info` 的 `$wbEncrypted` 字段）调用 `GET /v2/as/conversations/` 列出云端会话；再取 `/console/as/conversations/{id}/session` 的沙箱令牌，向 ACP `/acp/bootstrap` 发送 `session/load`，从 SSE `session/update` 流重建历史。
+- **解密**：`$wbEncrypted` 的主密钥来自 WorkBuddy 内置 Electron 的原生 `workbuddyStorage.loggerGet()`；通过 `WorkBuddy-app.exe` 的 `ELECTRON_RUN_AS_NODE=1` 执行内嵌 Node 脚本完成 AES-256-GCM 解包，令牌只经 stdout 返回、不落盘。可执行文件按「环境变量 `FUNCTION_BRIDGE_WORKBUDDY_EXE` → 运行中进程 → 注册表卸载项」自动发现。
+- **内容**：保留 user / assistant 消息（按 `messageId` 合并分块）、每个工具调用一行 `[tool:kind]`（参数截断 2KB）；`agent_thought_chunk`、`tool_call_update`、`plan`、`usage_update` 不入库；会话元数据（标题、时间、状态、模式）进 `index.json`。
+- **索引**：`SessionIndex.workbuddy_cloud_dir` 枚举云端快照，`ID_PATTERNS["workbuddy"]` 同时接受本地 UUID 与云端数字 id；与本地会话按 id 合并（云端 `fidelity=full` 优先）。快照是普通 NDJSON part，缓存/跳过/搜索逻辑完全复用。
+- **增量与失败**：`updatedAt` 未变且快照存在时不重复拉取；单会话拉取失败保留旧快照并记 `errors[].code`（`network`/`http_error`/`api_error`/`bad_response`）；云端删除的会话会清理快照。同步失败不阻塞本地入库。
+- **不干扰**：只读 WorkBuddy 本机凭据与云端，只写 `<database>/workbuddy/cloud/`；不改 WorkBuddy 自身存储。
+
 ## 端点与命令
 
 | 入口 | 行为 |
@@ -122,7 +133,7 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 | `--ingest-now` | 一次入库后退出；不启 HTTP 服务、不需要 token |
 | `--no-launch-watch` | 关掉启动监听，只留访问更新与手动入库 |
 
-新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--launch-rearm-grace`（默认 30）、`--cache-max-events`（默认 2000）、`--exit-ingest-timeout`（默认 5，0 关闭）、`--trae-cloud-import`；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`、`FUNCTION_BRIDGE_TRAE_CLOUD`、`FUNCTION_BRIDGE_TRAE_STORAGE`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
+新增 CLI 参数：`--database`、`--ingest-min-interval`（默认 60）、`--ingest-tick`（默认 5）、`--launch-rearm-grace`（默认 30）、`--cache-max-events`（默认 2000）、`--exit-ingest-timeout`（默认 5，0 关闭）、`--trae-cloud-import`、`--workbuddy-cloud-import`；环境变量：`FUNCTION_BRIDGE_DATABASE`、`FUNCTION_BRIDGE_AGENT_PROCESSES`、`FUNCTION_BRIDGE_TRAE_CLOUD`、`FUNCTION_BRIDGE_TRAE_STORAGE`、`FUNCTION_BRIDGE_WORKBUDDY_CLOUD`、`FUNCTION_BRIDGE_WORKBUDDY_HOME`、`FUNCTION_BRIDGE_WORKBUDDY_EXE`。`--allow-agents` 仍是启用跨 agent 层（含数据库）的总开关，不传时 v1 行为不变。
 
 ## 边界
 
@@ -162,3 +173,4 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - **Trae 云端错误分类**：`CloudError.code` 取值 `token_missing | token_expired | network | http_error | api_error | bad_response`；`sync_trae_cloud` 返回 `ok`/`tokenExpired`、单个 session 错误带 `code`，遇到 token 过期提前停止；`LocalDatabase.ingest` 将失败写入 `manifest.json` 的 `lastCloudSync`（含 `errorKind`/`at`），`/v2/database/status` 可见；本地入库不会因云端失败而中断。
 - **per-agent token + 脱敏**：`FUNCTION_BRIDGE_AGENT_TOKENS` 每 agent 一把只读 token；非 full token 的 read/search 默认脱敏。详见 [cross-agent-access.md](cross-agent-access.md#鉴权) 与 README「鉴权与脱敏」。
 - **实测（2026-12-18 临时库 + 临时端口 8796–8799，验证后已关闭并清理）**：全量入库 `scanned 82 / bodyCached 46`（dsh 23、workbuddy 13、trae 9、codebuddy 1；orca 12 条 metadata）；DSH 搜索命中 `19006a93`（dsh-model 相关 1408 分）；trae-token 只能搜 trae、读 dsh 返回 403；只读 token 搜索默认 redacted；`/v2/shutdown` 后有界退出把 `lastExitIngestAt` 写入 manifest；单测 126/126。
+- **WorkBuddy 云端存档（2026-12-18 生产库 `E:\function\bridge\database`）**：`--ingest-now --workbuddy-cloud-import` 拉取 5 个云端会话、498 条事件（`2127790646503534592` 最大：165 条消息 / 390 events），写入 `workbuddy/cloud/` 并缓存正文；`workbuddy` 分类 14 → 19，总记录 102 → 107；`id_matches("workbuddy", "2127816849247547392")` 可直接读取。单测新增 `tests/test_workbuddy_cloud.py` 7 项，全量 133/133。
