@@ -174,7 +174,7 @@ POST /v2/database/ingest
 - `FUNCTION_BRIDGE_READONLY_TOKEN`：只读 allowlist 内全部 agent（read/query/status/search）。
 - `FUNCTION_BRIDGE_AGENT_TOKENS`：`agent=token,agent=token`，每个 token **只读指定一个 agent**；访问其它 agent 返回 403 `agent_not_allowed`，`/v2/sessions`、`/v2/database/status` 也只展示该 agent。
 - `--allow-agents ...`：最外层 allowlist（缺省仅 DSH 且不建索引）。
-- **脱敏**：非 full token 调用 `read` / `search` 时默认对正文保守脱敏（Bearer、`sk-`、`ghp_`、`github_pat_`、`xox*`、`api_key=`/`password:` 等）；full token 可显式传 `redact: true`。响应带 `redacted`（替换次数），read 另带 warning `redacted`。审计不记正文；`search` 只记查询前 200 字。
+- **脱敏**：非 full token 调用 `read` / `search` 时默认对正文保守脱敏（Bearer、`sk-`、`ghp_`、`github_pat_`、`xox*`、`api_key=`/`password:`，含 JSON 形式 `"password": "..."`）；full token 可显式传 `redact: true`。响应带 `redacted`（替换次数），read 另带 warning `redacted`。审计不记正文；`search` 审计只记 `queryLength` 与带密钥的 `queryHmac`，不落原始查询。`/health` 仅返回全局 `database.stale`，详细统计走已鉴权的 `/v2/database/status`。
 
 `/resolve` 请求体：
 

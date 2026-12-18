@@ -135,6 +135,39 @@ class CloudSyncTests(unittest.TestCase):
             encoding="utf-8").strip().splitlines()
         self.assertEqual(json.loads(lines[0])["text"], "旧内容")
 
+    def test_incomplete_list_keeps_existing_snapshots(self):
+        conversations = self._conversations(ids=(CLOUD_ID, CLOUD_ID_2))
+        history = _history([_update("user_message_chunk", messageId="u1",
+                                    content={"type": "text", "text": "旧内容"})])
+        auth = {"token": "t", "uid": "u", "domain": "d"}
+        with mock.patch.object(workbuddy_cloud, "load_workbuddy_auth", return_value=auth), \
+                mock.patch.object(workbuddy_cloud, "fetch_cloud_conversations",
+                                  return_value=conversations), \
+                mock.patch.object(workbuddy_cloud, "fetch_cloud_history", return_value=history):
+            workbuddy_cloud.sync_workbuddy_cloud(self.cloud_dir)
+        with mock.patch.object(workbuddy_cloud, "load_workbuddy_auth", return_value=auth), \
+                mock.patch.object(workbuddy_cloud, "fetch_cloud_conversations",
+                                  side_effect=workbuddy_cloud.CloudError("too many pages",
+                                                                         "list_incomplete")):
+            stats = workbuddy_cloud.sync_workbuddy_cloud(self.cloud_dir)
+        self.assertFalse(stats["ok"])
+        self.assertFalse(stats["listComplete"])
+        self.assertEqual(stats["errors"][0]["code"], "list_incomplete")
+        self.assertEqual(stats["pruned"], 0)
+        self.assertEqual(stats["sessions"], 2)
+        self.assertTrue((self.cloud_dir / f"{CLOUD_ID}.jsonl").is_file())
+        self.assertTrue((self.cloud_dir / f"{CLOUD_ID_2}.jsonl").is_file())
+
+    def test_conversation_list_pagination_cap_raises(self):
+        page = {"code": 0, "data": {"conversations": [{"id": CLOUD_ID}],
+                                    "pagination": {"page": 1, "hasNext": True}}}
+        with mock.patch.object(workbuddy_cloud, "CLOUD_MAX_PAGES", 2), \
+                mock.patch.object(workbuddy_cloud, "_get_json", return_value=page):
+            with self.assertRaises(workbuddy_cloud.CloudError) as ctx:
+                workbuddy_cloud.fetch_cloud_conversations(
+                    {"token": "t", "uid": "u", "domain": "d"})
+        self.assertEqual(ctx.exception.code, "list_incomplete")
+
     def test_conversation_list_pagination(self):
         pages = {
             1: {"code": 0, "data": {"conversations": [{"id": CLOUD_ID}],

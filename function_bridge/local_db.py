@@ -57,11 +57,23 @@ try:  # package import vs direct execution
     from .read_driver import ReadError as _DshReadError
     from .read_driver import _decompress as _dsh_decompress
     from .read_driver import extract_text as _dsh_extract_text
+    from .retrieval import (
+        SEARCH_VERSION, query_cjk_chars, rank_documents, tokenize_query,
+    )
+    from .search_index import (
+        search_candidates, search_index_status, session_body, sync_search_index,
+    )
 except ImportError:  # pragma: no cover
     from session_index import canonical_id  # noqa: F401
     from read_driver import ReadError as _DshReadError
     from read_driver import _decompress as _dsh_decompress
     from read_driver import extract_text as _dsh_extract_text
+    from retrieval import (
+        SEARCH_VERSION, query_cjk_chars, rank_documents, tokenize_query,
+    )
+    from search_index import (
+        search_candidates, search_index_status, session_body, sync_search_index,
+    )
 
 
 VERSION = 2
@@ -283,10 +295,14 @@ def normalise_event(agent: str, row: dict[str, Any], fidelity: str = "full") -> 
         return event
     content = row.get("content")
     if isinstance(content, list):
+        # WorkBuddy/CodeBuddy use input_text/output_text; other agents use text.
+        text_part_types = {"text", "input_text", "output_text"}
         texts = [part.get("text", "") for part in content
-                 if isinstance(part, dict) and part.get("type") == "text"
+                 if isinstance(part, dict) and part.get("type") in text_part_types
                  and isinstance(part.get("text"), str)]
         event["text"] = "\n".join(texts)
+    elif isinstance(content, str):
+        event["text"] = content
     elif isinstance(row.get("text"), str):
         event["text"] = row["text"]
     return event
@@ -876,6 +892,12 @@ class LocalDatabase:
         phase = "complete"
         if timed_out:
             phase = "metadata-only" if cached == 0 and skipped == 0 else "partial"
+        search_index_stats: dict[str, Any] | None = None
+        try:
+            search_index_stats = sync_search_index(
+                self.root, acquire_lock=False, deadline=deadline)
+        except Exception as error:  # derived index is best-effort
+            search_index_stats = {"error": f"{type(error).__name__}: {error}"}
         self.last_ingest_at = now
         self.ingest_count += 1
         if reason == "bridge-exit":
@@ -895,7 +917,9 @@ class LocalDatabase:
             "lastExitIngestAt": self.last_exit_ingest_at,
             "ingestCount": self.ingest_count,
             "lastStats": {**stats, "bodyCached": cached, "bodySkipped": skipped,
-                          "reason": reason, "detected": signals, "phase": phase},
+                          "reason": reason, "detected": signals, "phase": phase,
+                          **({"searchIndex": search_index_stats}
+                             if search_index_stats is not None else {})},
             "tombstones": [
                 {"agent": a, "canonicalId": c}
                 for a, c in sorted(self.index.tombstones_snapshot())
@@ -921,6 +945,8 @@ class LocalDatabase:
         result = {**stats, "bodyCached": cached, "bodySkipped": skipped,
                   "agents": counts, "reason": reason, "detected": signals,
                   "phase": phase}
+        if search_index_stats is not None:
+            result["searchIndex"] = search_index_stats
         if cloud is not None:
             result["cloud"] = cloud
         return result
@@ -1009,6 +1035,11 @@ class LocalDatabase:
                         "truncatedBy": truncated,
                         "events": events,
                     })
+                    try:
+                        sync_search_index(self.root, only=[(agent, rec.canonical_id)],
+                                          acquire_lock=False)
+                    except Exception:  # derived index is best-effort
+                        pass
                     self._clear_skip(agent, rec.canonical_id)
                     self.last_ingest_at = time.time()
                     self._log({"at": utc_now(), "reason": "on-access", "agent": agent,
@@ -1098,7 +1129,7 @@ class LocalDatabase:
         }
 
     def search_bodies(self, query: str, *, agents: Iterable[str] | None = None,
-                      limit: int = 20) -> dict[str, Any]:
+                      limit: int = 20, backend: str = "auto") -> dict[str, Any]:
         """Full-text search over cached session bodies (messages and summaries).
 
         Only sessions whose bodies are cached are searched (DSH text events,
@@ -1108,6 +1139,7 @@ class LocalDatabase:
         """
         q = (query or "").strip()
         terms = [t for t in q.lower().split() if t]
+        tokens = tokenize_query(q)
         wanted = [a for a in (agents if agents is not None else AGENT_IDS) if a in AGENT_IDS]
         cap = max(1, min(int(limit or 20), 100))
         meta: dict[tuple[str, str], SessionRecord] = {}
@@ -1116,81 +1148,151 @@ class LocalDatabase:
         results: list[dict[str, Any]] = []
         scanned = 0
         without_body = 0
+        search_backend = "json-scan"
+        search_degraded = False
         if terms:
-            for agent in wanted:
-                directory = self.agent_dir(agent) / "sessions"
-                if not directory.is_dir():
-                    continue
-                for path in sorted(directory.glob("*.json")):
-                    try:
-                        doc = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
+            documents: list[dict[str, Any]] = []
+            used_index = False
+            if backend != "json" and tokens:
+                # Candidate pool scales with the requested page size; the
+                # reranker still runs the full multi-channel scoring on it.
+                index_result = search_candidates(
+                    self.root, q, limit=min(max(cap * 4, 20), 200))
+                if index_result is None:
+                    search_degraded = backend == "index"
+                else:
+                    candidates = [item for item in index_result.get("candidates", [])
+                                  if item.get("agent") in wanted]
+                    if candidates or not query_cjk_chars(q):
+                        used_index = True
+                        search_backend = "sqlite-fts5"
+                        index_meta = index_result.get("meta", {})
+                        if agents is not None:
+                            scanned = sum(int(index_meta.get(f"agent:{agent}:scanned", 0) or 0)
+                                          for agent in wanted)
+                            without_body = sum(
+                                int(index_meta.get(f"agent:{agent}:withoutBody", 0) or 0)
+                                for agent in wanted)
+                        else:
+                            scanned = int(index_meta.get("scannedSessions", 0) or 0)
+                            without_body = int(index_meta.get("sessionsWithoutBody", 0) or 0)
+                        for candidate in candidates:
+                            agent = str(candidate["agent"])
+                            session_id = str(candidate["sessionId"])
+                            path = self.agent_dir(agent) / "sessions" / f"{session_id}.json"
+                            try:
+                                doc = json.loads(path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                continue
+                            if not isinstance(doc, dict):
+                                continue
+                            body = session_body(doc.get("events"))
+                            if not body:
+                                continue
+                            rec = meta.get((agent, session_id))
+                            title = candidate.get("title") or (
+                                (rec.title if rec is not None else None) or "")
+                            workspace = candidate.get("workspace") or (
+                                (rec.workspace if rec is not None else None) or "")
+                            documents.append({
+                                "key": (agent, session_id),
+                                "agent": agent,
+                                "sessionId": session_id,
+                                "body": body,
+                                "title": title,
+                                "workspace": workspace,
+                                "fidelity": doc.get("fidelity"),
+                                "cachedAt": doc.get("cachedAt"),
+                                "updatedAt": candidate.get("updatedAt") or (
+                                    (rec.updated_at if rec is not None else None)
+                                    or doc.get("cachedAt")),
+                            })
+            if not used_index:
+                for agent in wanted:
+                    directory = self.agent_dir(agent) / "sessions"
+                    if not directory.is_dir():
                         continue
-                    if not isinstance(doc, dict):
-                        continue
-                    events = doc.get("events")
-                    if not isinstance(events, list) or not events:
-                        without_body += 1
-                        continue
-                    scanned += 1
-                    session_id = str(doc.get("canonicalSessionId") or path.stem)
-                    rec = meta.get((agent, session_id))
-                    title = (rec.title if rec is not None else None) or ""
-                    workspace = (rec.workspace if rec is not None else None) or ""
-                    chunks: list[str] = []
-                    for event in events:
-                        if not isinstance(event, dict):
+                    for path in sorted(directory.glob("*.json")):
+                        try:
+                            doc = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
                             continue
-                        text = event.get("text")
-                        if isinstance(text, str) and text:
-                            chunks.append(text)
-                        for key in ("intent", "outcome"):
-                            value = event.get(key)
-                            if isinstance(value, str) and value:
-                                chunks.append(value)
-                        for key in ("actions", "learnings"):
-                            value = event.get(key)
-                            if isinstance(value, list):
-                                chunks.extend(str(item) for item in value if isinstance(item, str))
-                    body = "\n".join(chunks)
-                    low = body.lower()
-                    low_meta = (title + "\n" + workspace).lower()
-                    counts = {term: low.count(term) for term in terms}
-                    title_hits = {term: low_meta.count(term) for term in terms}
-                    if not all(counts[t] > 0 or title_hits[t] > 0 for t in terms):
-                        continue
-                    snippets: list[str] = []
-                    for term in terms:
-                        pos = low.find(term)
-                        if pos < 0:
+                        if not isinstance(doc, dict):
                             continue
-                        start = max(0, pos - 70)
-                        end = min(len(body), pos + len(term) + 70)
-                        snippet = re.sub(r"\s+", " ", body[start:end]).strip()
-                        if snippet:
-                            snippets.append(snippet)
-                    score = sum(counts.values()) + 10 * sum(title_hits.values())
-                    results.append({
-                        "agent": agent,
-                        "sessionId": session_id,
-                        "canonicalSessionId": session_id,
-                        "title": title or None,
-                        "workspace": workspace or None,
-                        "fidelity": doc.get("fidelity"),
-                        "cachedAt": doc.get("cachedAt"),
-                        "score": score,
-                        "matches": {t: counts[t] + title_hits[t] for t in terms},
-                        "snippets": snippets[:4],
-                    })
-        results.sort(key=lambda row: (-row["score"], row["agent"], row["sessionId"]))
+                        events = doc.get("events")
+                        if not isinstance(events, list) or not events:
+                            without_body += 1
+                            continue
+                        scanned += 1
+                        session_id = str(doc.get("canonicalSessionId") or path.stem)
+                        rec = meta.get((agent, session_id))
+                        title = (rec.title if rec is not None else None) or ""
+                        workspace = (rec.workspace if rec is not None else None) or ""
+                        body = session_body(events)
+                        documents.append({
+                            "key": (agent, session_id),
+                            "agent": agent,
+                            "sessionId": session_id,
+                            "body": body,
+                            "title": title,
+                            "workspace": workspace,
+                            "fidelity": doc.get("fidelity"),
+                            "cachedAt": doc.get("cachedAt"),
+                            "updatedAt": ((rec.updated_at if rec is not None else None)
+                                          or doc.get("cachedAt")),
+                        })
+            for row in rank_documents(q, documents)[:cap]:
+                item = row["doc"]
+                body = item["body"]
+                low = body.lower()
+                title = item["title"]
+                workspace = item["workspace"]
+                low_meta = (title + "\n" + workspace).lower()
+                # Legacy fields keep their pre-RRF semantics for compatibility.
+                counts = {term: low.count(term) for term in terms}
+                title_hits = {term: low_meta.count(term) for term in terms}
+                legacy_score = sum(counts.values()) + 10 * sum(title_hits.values())
+                snippets: list[str] = []
+                seen_snippets: set[str] = set()
+                for token in [*tokens, *terms]:
+                    pos = low.find(token)
+                    if pos < 0:
+                        continue
+                    start = max(0, pos - 70)
+                    end = min(len(body), pos + len(token) + 70)
+                    snippet = re.sub(r"\s+", " ", body[start:end]).strip()
+                    if snippet and snippet not in seen_snippets:
+                        seen_snippets.add(snippet)
+                        snippets.append(snippet)
+                    if len(snippets) >= 4:
+                        break
+                results.append({
+                    "agent": item["agent"],
+                    "sessionId": item["sessionId"],
+                    "canonicalSessionId": item["sessionId"],
+                    "title": title or None,
+                    "workspace": workspace or None,
+                    "fidelity": item["fidelity"],
+                    "cachedAt": item["cachedAt"],
+                    "score": legacy_score,
+                    "matches": {t: counts[t] + title_hits[t] for t in terms},
+                    "snippets": snippets[:4],
+                    "rankScore": row["rankScore"],
+                    "channels": row["channels"],
+                    "ranking": row["ranking"],
+                })
         return {
             "query": q,
             "terms": terms,
+            "queryTokens": tokens,
+            "searchVersion": SEARCH_VERSION,
+            "searchBackend": search_backend,
+            "searchDegraded": search_degraded,
             "agents": wanted,
             "scannedSessions": scanned,
             "sessionsWithoutBody": without_body,
-            "returned": min(len(results), cap),
-            "results": results[:cap],
+            "returned": len(results),
+            "results": results,
         }
 
     def status(self) -> dict[str, Any]:
@@ -1253,6 +1355,7 @@ class LocalDatabase:
                 "ingest": self.log_path.stat().st_size if self.log_path.is_file() else 0,
                 "watch": self.watch_log_path.stat().st_size if self.watch_log_path.is_file() else 0,
             },
+            "searchIndex": search_index_status(self.root),
         }
 
 

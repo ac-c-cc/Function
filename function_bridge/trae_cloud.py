@@ -299,14 +299,19 @@ def _paged_items(url: str, token: str, timeout: float, page_size: int) -> list[d
         if isinstance(data, list):
             return [item for item in data if isinstance(item, dict)]
         if not isinstance(data, dict):
-            break
+            raise CloudError("unexpected cloud page payload", "bad_response")
         page = data.get("items") or []
         items.extend(item for item in page if isinstance(item, dict))
         next_token = data.get("next_page_token")
-        if not next_token or next_token == token_value or not page:
-            break
+        if not next_token:
+            return items
+        if next_token == token_value:
+            raise CloudError("repeated cloud page token", "list_incomplete")
+        if not page:
+            raise CloudError("empty cloud page with next_page_token", "list_incomplete")
         token_value = str(next_token)
-    return items
+    raise CloudError(f"cloud list incomplete after {CLOUD_MAX_PAGES} pages",
+                     "list_incomplete")
 
 
 def fetch_cloud_sessions(token: str, *, base_url: str = CLOUD_API_BASE,
@@ -469,13 +474,16 @@ def sync_trae_cloud(out_dir: Path, *, token: str | None = None,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     token = token or load_trae_token(storage_path)
-    sessions = fetch_cloud_sessions(token, base_url=base_url, timeout=timeout)
     index_path = out_dir / "index.json"
     try:
         old_doc = json.loads(index_path.read_text(encoding="utf-8"))
         old_sessions = old_doc.get("sessions", {}) if isinstance(old_doc, dict) else {}
     except (OSError, ValueError):
         old_sessions = {}
+    try:
+        sessions = fetch_cloud_sessions(token, base_url=base_url, timeout=timeout)
+    except CloudError as error:
+        return _cloud_list_error_stats(old_sessions, error, out_dir)
     new_sessions: dict[str, dict[str, Any]] = {}
     written = skipped = 0
     event_total = 0
@@ -524,13 +532,23 @@ def sync_trae_cloud(out_dir: Path, *, token: str | None = None,
         }
         written += 1
         event_total += len(rows)
-    live = set(new_sessions)
-    for path in out_dir.glob("*.jsonl"):
-        if path.stem not in live:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+    pruned = 0
+    if token_expired:
+        # Incomplete history pass: keep old snapshots for every unvisited id.
+        for sid, previous in old_sessions.items() if isinstance(old_sessions, dict) else []:
+            if (sid not in new_sessions and isinstance(previous, dict)
+                    and (out_dir / f"{sid}.jsonl").is_file()):
+                new_sessions[sid] = previous
+                event_total += int(previous.get("eventCount", 0) or 0)
+    else:
+        live = set(new_sessions)
+        for path in out_dir.glob("*.jsonl"):
+            if path.stem not in live:
+                try:
+                    path.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
     _atomic_write(index_path, json.dumps({
         "updatedAt": utc_now(),
         "count": len(new_sessions),
@@ -544,6 +562,27 @@ def sync_trae_cloud(out_dir: Path, *, token: str | None = None,
         "errors": errors,
         "ok": token_expired is False,
         "tokenExpired": token_expired,
+        "listComplete": True,
+        "pruned": pruned,
+        "dir": str(out_dir),
+    }
+
+
+def _cloud_list_error_stats(old_sessions: dict[str, Any], error: CloudError,
+                            out_dir: Path) -> dict[str, Any]:
+    """List fetch failed/was incomplete: preserve every existing snapshot."""
+    old = [v for v in old_sessions.values() if isinstance(v, dict)] \
+        if isinstance(old_sessions, dict) else []
+    return {
+        "sessions": len(old),
+        "written": 0,
+        "skipped": len(old),
+        "events": sum(int(v.get("eventCount", 0) or 0) for v in old),
+        "errors": [{"error": str(error), "code": error.code}],
+        "ok": False,
+        "tokenExpired": error.code == "token_expired",
+        "listComplete": False,
+        "pruned": 0,
         "dir": str(out_dir),
     }
 

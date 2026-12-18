@@ -107,6 +107,58 @@ class CloudSyncTests(unittest.TestCase):
             self.assertEqual(pruned["sessions"], 1)
             self.assertFalse((self.cloud_dir / f"{LOCAL_ID}.jsonl").exists())
 
+    def test_token_expired_keeps_unvisited_snapshots(self):
+        sessions = self._fake_sessions([CLOUD_ID, LOCAL_ID])
+        with mock.patch.object(trae_cloud, "fetch_cloud_sessions", return_value=sessions), \
+                mock.patch.object(trae_cloud, "fetch_cloud_messages",
+                                  side_effect=lambda token, sid, **kw: [_user_message("m1", "旧")]):
+            trae_cloud.sync_trae_cloud(self.cloud_dir, token="t")
+        # Both sessions changed; the second fetch hits token_expired.
+        for session in sessions:
+            session["updated_at"] = "1700000099999"
+        calls = {"n": 0}
+
+        def flaky(token, sid, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [_user_message("m1", "新")]
+            raise trae_cloud.CloudError("expired", "token_expired")
+
+        with mock.patch.object(trae_cloud, "fetch_cloud_sessions", return_value=sessions), \
+                mock.patch.object(trae_cloud, "fetch_cloud_messages", side_effect=flaky):
+            stats = trae_cloud.sync_trae_cloud(self.cloud_dir, token="t")
+        self.assertTrue(stats["tokenExpired"])
+        self.assertEqual(stats["pruned"], 0)
+        self.assertEqual(stats["sessions"], 2)
+        self.assertTrue((self.cloud_dir / f"{CLOUD_ID}.jsonl").is_file())
+        self.assertTrue((self.cloud_dir / f"{LOCAL_ID}.jsonl").is_file())
+        index = json.loads((self.cloud_dir / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["count"], 2)
+
+    def test_incomplete_list_keeps_existing_snapshots(self):
+        sessions = self._fake_sessions([CLOUD_ID])
+        with mock.patch.object(trae_cloud, "fetch_cloud_sessions", return_value=sessions), \
+                mock.patch.object(trae_cloud, "fetch_cloud_messages",
+                                  return_value=[_user_message("m1", "旧")]):
+            trae_cloud.sync_trae_cloud(self.cloud_dir, token="t")
+        with mock.patch.object(trae_cloud, "fetch_cloud_sessions",
+                               side_effect=trae_cloud.CloudError("too many pages", "list_incomplete")):
+            stats = trae_cloud.sync_trae_cloud(self.cloud_dir, token="t")
+        self.assertFalse(stats["ok"])
+        self.assertFalse(stats["listComplete"])
+        self.assertEqual(stats["errors"][0]["code"], "list_incomplete")
+        self.assertEqual(stats["pruned"], 0)
+        self.assertTrue((self.cloud_dir / f"{CLOUD_ID}.jsonl").is_file())
+
+    def test_pagination_cap_raises_list_incomplete(self):
+        page = {"code": 0, "data": {"items": [{"chat_session_id": CLOUD_ID}],
+                                    "next_page_token": "next"}}
+        with mock.patch.object(trae_cloud, "CLOUD_MAX_PAGES", 2), \
+                mock.patch.object(trae_cloud, "_get_json", return_value=page):
+            with self.assertRaises(trae_cloud.CloudError) as ctx:
+                trae_cloud.fetch_cloud_sessions("t")
+        self.assertEqual(ctx.exception.code, "list_incomplete")
+
     def test_enumerate_cloud_records(self):
         self.cloud_dir.mkdir(parents=True)
         snapshot = self.cloud_dir / f"{CLOUD_ID}.jsonl"

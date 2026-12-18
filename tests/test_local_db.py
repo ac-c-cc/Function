@@ -657,10 +657,24 @@ class DatabaseEndpointTests(unittest.TestCase):
         code, payload = self._call("/health", token=None)
         self.assertEqual(code, 200)
         self.assertTrue(payload["ok"])
+        self.assertEqual(set(payload["database"]), {"enabled", "stale"})
         self.assertEqual(self.db.last_activity, 0)  # /health must not re-arm
         code, _ = self._call("/v2/database/status")
         self.assertEqual(code, 200)
         self.assertGreater(self.db.last_activity, 0)
+
+    def test_search_audit_does_not_store_raw_query(self):
+        code, payload = self._call("/v2/search", "POST",
+                                   {"query": "secret-hunter2 冰美式咖啡", "limit": 5})
+        self.assertEqual(code, 200)
+        self.assertIn("searchBackend", payload)
+        lines = (self.home / "bridge" / "audit.jsonl").read_text(
+            encoding="utf-8").strip().splitlines()
+        last = json.loads(lines[-1])
+        self.assertEqual(last["event"], "search")
+        self.assertNotIn("secret-hunter2", json.dumps(last, ensure_ascii=False))
+        self.assertIn("queryHmac", last)
+        self.assertEqual(last["queryLength"], len("secret-hunter2 冰美式咖啡"))
 
 
 if __name__ == "__main__":

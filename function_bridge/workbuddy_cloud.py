@@ -370,10 +370,14 @@ def fetch_cloud_conversations(auth: dict[str, Any], *,
             items.extend(item for item in page_items if isinstance(item, dict))
         pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
         if not pagination.get("hasNext"):
-            break
+            return items
         next_page = pagination.get("page")
-        page = int(next_page) + 1 if isinstance(next_page, int) else page + 1
-    return items
+        candidate = int(next_page) + 1 if isinstance(next_page, int) else page + 1
+        if candidate <= page:
+            raise CloudError("non-advancing cloud conversation page", "list_incomplete")
+        page = candidate
+    raise CloudError(f"cloud conversation list incomplete after {CLOUD_MAX_PAGES} pages",
+                     "list_incomplete")
 
 
 def fetch_cloud_history(auth: dict[str, Any], conversation: dict[str, Any], *,
@@ -555,13 +559,29 @@ def sync_workbuddy_cloud(out_dir: Path, *, auth: dict[str, Any] | None = None,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     auth = auth or load_workbuddy_auth(home=home, exe=exe)
-    conversations = fetch_cloud_conversations(auth, base_url=base_url, timeout=timeout)
     index_path = out_dir / "index.json"
     try:
         old_doc = json.loads(index_path.read_text(encoding="utf-8"))
         old_sessions = old_doc.get("sessions", {}) if isinstance(old_doc, dict) else {}
     except (OSError, ValueError):
         old_sessions = {}
+    try:
+        conversations = fetch_cloud_conversations(auth, base_url=base_url, timeout=timeout)
+    except CloudError as error:
+        old = [v for v in old_sessions.values() if isinstance(v, dict)] \
+            if isinstance(old_sessions, dict) else []
+        return {
+            "sessions": len(old),
+            "written": 0,
+            "skipped": len(old),
+            "events": sum(int(v.get("eventCount", 0) or 0) for v in old),
+            "errors": [{"error": str(error), "code": error.code}],
+            "ok": False,
+            "tokenExpired": error.code == "token_expired",
+            "listComplete": False,
+            "pruned": 0,
+            "dir": str(out_dir),
+        }
     new_sessions: dict[str, dict[str, Any]] = {}
     written = skipped = 0
     event_total = 0
@@ -609,10 +629,12 @@ def sync_workbuddy_cloud(out_dir: Path, *, auth: dict[str, Any] | None = None,
         written += 1
         event_total += len(rows)
     live = set(new_sessions)
+    pruned = 0
     for path in out_dir.glob("*.jsonl"):
         if path.stem not in live:
             try:
                 path.unlink()
+                pruned += 1
             except OSError:
                 pass
     _atomic_write(index_path, json.dumps({
@@ -628,6 +650,8 @@ def sync_workbuddy_cloud(out_dir: Path, *, auth: dict[str, Any] | None = None,
         "errors": errors,
         "ok": True,
         "tokenExpired": False,
+        "listComplete": True,
+        "pruned": pruned,
         "dir": str(out_dir),
     }
 

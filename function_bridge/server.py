@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import hmac
 import json
 import os
@@ -962,6 +963,11 @@ class Handler(BaseHTTPRequestHandler):
         supplied = supplied or self.headers.get("X-Function-Token", "")
         return self.bridge.scope_for_token(supplied)
 
+    def _query_hmac(self, query: str) -> str:
+        """Keyed digest for audit logs; raw queries are never persisted."""
+        key = str(self.bridge.token or "function-bridge").encode("utf-8")
+        return hmac.new(key, query.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
     def _auth_level(self) -> str | None:
         """Return 'full', 'readonly', 'agent:<name>', or None."""
         scope = self._scope()
@@ -999,14 +1005,10 @@ class Handler(BaseHTTPRequestHandler):
             }
             if self.bridge.db is not None:
                 fresh = self.bridge.db.staleness()
-                payload["database"] = {
-                    "enabled": True,
-                    "stale": fresh["stale"],
-                    "lastIngestAt": fresh["lastIngestAt"],
-                    "lastIngestAgeSec": fresh["lastIngestAgeSec"],
-                    "staleAfterSec": fresh["staleAfterSec"],
-                    "staleHint": fresh["staleHint"],
-                }
+                # Unauthenticated probe: only global state. Detailed counts,
+                # ingest timestamps and index stats live in authenticated
+                # /v2/database/status (scoped per token).
+                payload["database"] = {"enabled": True, "stale": fresh["stale"]}
             else:
                 payload["database"] = {"enabled": False}
             self._send(200, payload)
@@ -1151,7 +1153,8 @@ class Handler(BaseHTTPRequestHandler):
             fresh = self.bridge.db.staleness()
             result["databaseStale"] = bool(fresh.get("stale"))
             result["staleHint"] = fresh.get("staleHint")
-            self.bridge._audit("search", query=query[:200], agents=agents,
+            self.bridge._audit("search", queryLength=len(query),
+                               queryHmac=self._query_hmac(query), agents=agents,
                                returned=result.get("returned"), redacted=redact)
             self._send(200, result)
             return

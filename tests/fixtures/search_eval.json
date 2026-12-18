@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "documents": [
+    {
+      "id": "dsh-coffee",
+      "agent": "dsh",
+      "title": "饮品偏好",
+      "workspace": "E:/notes",
+      "updatedAt": "2026-12-18T08:00:00Z",
+      "text": "用户喜欢喝冰美式咖啡，常去公司楼下的星巴克。"
+    },
+    {
+      "id": "workbuddy-bridge",
+      "agent": "workbuddy",
+      "title": "bridge/database",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T08:10:00Z",
+      "text": "会话记录读取优化：先评测基线，再做中文分词与多路召回，最后引入 SQLite 派生索引。"
+    },
+    {
+      "id": "trae-cloud",
+      "agent": "trae",
+      "title": "Trae 云端导入",
+      "workspace": "https://example/repo",
+      "updatedAt": "2026-12-18T08:20:00Z",
+      "text": "Trae 云端会话导入通过 chat_sessions 与 messages 接口，解密登录态后写入快照。"
+    },
+    {
+      "id": "codebuddy-deploy",
+      "agent": "codebuddy",
+      "title": "Deployment checklist",
+      "workspace": "E:/deploy",
+      "updatedAt": "2026-12-17T08:00:00Z",
+      "text": "Deploy the staging bridge and verify health checks before promoting to production."
+    },
+    {
+      "id": "orca-process",
+      "agent": "orca",
+      "title": "进程退出排查",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T08:30:00Z",
+      "text": "进程退出时先停止 watcher，再做有界收尾入库，最后关闭 HTTP 服务。"
+    },
+    {
+      "id": "dsh-dsh-tui",
+      "agent": "dsh",
+      "title": "DSH 删除机制咨询",
+      "workspace": "E:/cc",
+      "updatedAt": "2026-12-16T08:00:00Z",
+      "text": "dsh-tui 会话删除机制：支持 includeTrash 读取回收站，默认只读不物理删除。"
+    },
+    {
+      "id": "workbuddy-cloud",
+      "agent": "workbuddy",
+      "title": "WorkBuddy 云端存档",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T08:40:00Z",
+      "text": "WorkBuddy 云端会话通过 ACP session/load 重建历史，工具调用归一化为 [tool:kind]。"
+    },
+    {
+      "id": "dsh-zstd",
+      "agent": "dsh",
+      "title": "zstd 帧索引",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T08:50:00Z",
+      "text": "DSH 日志为多帧 zstd，需要按帧偏移建立索引，尾部读取避免全量解压。"
+    },
+    {
+      "id": "trae-redact",
+      "agent": "trae",
+      "title": "脱敏与审计",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T09:00:00Z",
+      "text": "读取输出层统一脱敏，审计查询使用带密钥的 HMAC，健康检查只保留全局计数。"
+    },
+    {
+      "id": "codebuddy-tests",
+      "agent": "codebuddy",
+      "title": "unittest fixtures",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-18T09:10:00Z",
+      "text": "Add deterministic fixture tests for pagination caps and incomplete cloud lists."
+    },
+    {
+      "id": "workbuddy-coffee-en",
+      "agent": "workbuddy",
+      "title": "Coffee notes",
+      "workspace": "E:/notes",
+      "updatedAt": "2026-12-17T09:00:00Z",
+      "text": "The user drinks iced americano coffee near the office every afternoon."
+    },
+    {
+      "id": "orca-empty",
+      "agent": "orca",
+      "title": "Orca metadata",
+      "workspace": "E:/function/bridge",
+      "updatedAt": "2026-12-15T09:00:00Z",
+      "text": "Orca sessions only expose metadata; bodies are not available in the cache."
+    }
+  ],
+  "queries": [
+    {"query": "我下午想喝点冰的咖啡", "expected": ["dsh-coffee"], "type": "zh", "split": "train"},
+    {"query": "删除会话咨询", "expected": ["dsh-dsh-tui"], "type": "zh", "split": "train"},
+    {"query": "中文分词和多路召回", "expected": ["workbuddy-bridge"], "type": "zh", "split": "train"},
+    {"query": "云端会话怎么存档", "expected": ["workbuddy-cloud"], "type": "zh", "split": "train"},
+    {"query": "进程退出怎么收尾", "expected": ["orca-process"], "type": "zh", "split": "train"},
+    {"query": "staging bridge health checks", "expected": ["codebuddy-deploy"], "type": "en", "split": "train"},
+    {"query": "iced coffee afternoon", "expected": ["workbuddy-coffee-en"], "type": "en", "split": "train"},
+    {"query": "楼下常去的咖啡店", "expected": ["dsh-coffee"], "type": "zh", "split": "holdout"},
+    {"query": "避免把日志全部解压", "expected": ["dsh-zstd"], "type": "zh", "split": "holdout"},
+    {"query": "审计查询不要存明文", "expected": ["trae-redact"], "type": "zh", "split": "holdout"},
+    {"query": "工具调用怎么归一化", "expected": ["workbuddy-cloud"], "type": "zh", "split": "holdout"},
+    {"query": "登录态怎么解密", "expected": ["trae-cloud"], "type": "zh", "split": "holdout"},
+    {"query": "pagination cap incomplete cloud lists", "expected": ["codebuddy-tests"], "type": "en", "split": "holdout"},
+    {"query": "metadata bodies cache", "expected": ["orca-empty"], "type": "en", "split": "holdout"},
+    {"query": "量子纠缠火箭发动机", "expected": [], "type": "no-answer", "split": "train"},
+    {"query": "火星殖民计划", "expected": [], "type": "no-answer", "split": "train"},
+    {"query": "definitely-absent-term", "expected": [], "type": "no-answer", "split": "train"},
+    {"query": "quantum rocket engine", "expected": [], "type": "no-answer", "split": "train"},
+    {"query": "深海潜艇焊接工艺", "expected": [], "type": "no-answer", "split": "holdout"},
+    {"query": "古代青铜器铭文考据", "expected": [], "type": "no-answer", "split": "holdout"},
+    {"query": "blockchain consensus fork", "expected": [], "type": "no-answer", "split": "holdout"},
+    {"query": "月面基地氧气循环", "expected": [], "type": "no-answer", "split": "holdout"}
+  ]
+}

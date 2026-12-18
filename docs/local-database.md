@@ -174,3 +174,62 @@ bridge 自身收到 `SIGINT`（Ctrl+C）/ `SIGTERM` 时，在退出前做一次*
 - **per-agent token + 脱敏**：`FUNCTION_BRIDGE_AGENT_TOKENS` 每 agent 一把只读 token；非 full token 的 read/search 默认脱敏。详见 [cross-agent-access.md](cross-agent-access.md#鉴权) 与 README「鉴权与脱敏」。
 - **实测（2026-12-18 临时库 + 临时端口 8796–8799，验证后已关闭并清理）**：全量入库 `scanned 82 / bodyCached 46`（dsh 23、workbuddy 13、trae 9、codebuddy 1；orca 12 条 metadata）；DSH 搜索命中 `19006a93`（dsh-model 相关 1408 分）；trae-token 只能搜 trae、读 dsh 返回 403；只读 token 搜索默认 redacted；`/v2/shutdown` 后有界退出把 `lastExitIngestAt` 写入 manifest；单测 126/126。
 - **WorkBuddy 云端存档（2026-12-18 生产库 `E:\function\bridge\database`）**：`--ingest-now --workbuddy-cloud-import` 拉取 5 个云端会话、498 条事件（`2127790646503534592` 最大：165 条消息 / 390 events），写入 `workbuddy/cloud/` 并缓存正文；`workbuddy` 分类 14 → 19，总记录 102 → 107；`id_matches("workbuddy", "2127816849247547392")` 可直接读取。单测新增 `tests/test_workbuddy_cloud.py` 7 项，全量 133/133。
+
+## 2026-12-18 检索质量、派生索引与安全收尾
+
+### 云端同步防误删（优先修复）
+
+- `fetch_cloud_sessions` / `fetch_cloud_conversations` 达到 `CLOUD_MAX_PAGES`、分页 token 重复/不前进或空页带下一页时，抛 `CloudError(code="list_incomplete")`，不再静默返回不完整列表。
+- 列表获取失败/不完整时 `sync_*_cloud` 保留全部旧快照与旧 `index.json`，返回 `ok=false`、`listComplete=false`、`pruned=0` 与 `errors[].code`；只有完整成功的列表才允许 prune。
+- Trae 历史拉取中途 `token_expired` 时保留所有未遍历旧快照并跳过 prune；WorkBuddy 单会话失败仍保留该会话旧快照。
+
+### 阶段 0：评测基线与覆盖报告
+
+- `function_bridge/search_eval.py` + `scripts/eval_search.py`：
+  - 固定合成 fixture（`tests/fixtures/search_eval.json`，12 文档、14 条中英查询、8 条无答案查询，按 train/holdout 分组），不依赖本机隐私会话。
+  - 对比旧空格分词 AND（`legacy`）与新多通道排序（`new`），输出 `recall@5`、`MRR@5`、无答案误报率、延迟中位数/P95。
+  - `--database <path>` 只读输出覆盖缺口报告（records / cachedFiles / eventsCached / searchableBodies / metadataOnly）。
+  - `--snapshot <path>` 输出搜索响应结构快照（旧字段 + 新字段）。
+- 当前 fixture 结果：legacy `recall@5=0.2857`、`MRR@5=0.2857`；new 全部 `recall@5=1.0`、`MRR@5=1.0`，无答案误报率 `0.0`（train/holdout 均为 0）。
+- 生产库实测（72 个有正文会话）：旧 JSON 全量扫描约 256–432ms/次；新实现阶段 1（JSON 扫描）约 276–432ms；阶段 2 走 FTS5 候选池后：选择性中文查询约 52–62ms，宽泛查询（候选多、需回读候选 JSON 重排）约 180–350ms。索引只减少候选集，不缓存正文，宽泛查询仍受候选 JSON 读取限制。
+
+### 阶段 1：多通道检索（旧字段语义不变）
+
+- 新增 `function_bridge/retrieval.py`：拉丁词 + CJK 2-gram 分词、停用词过滤；6 个独立通道 `strict` / `relaxed` / `like` / `single` / `title` / `ngram`，RRF（K=60，权重 1.0/0.8/1.0/0.6/1.0/0.7）；长度归一化（下限 0.4）与 30 天半衰期时间衰减（下限 0.5）。拉丁词按词边界计数，避免 `term` 命中 `deterministic`。
+- `search_bodies()` 保留旧字段旧语义：`terms` 仍为空格切分、`matches`/`score` 仍按旧公式；新增 `queryTokens`、`searchVersion`、`searchBackend`、`searchDegraded`，每条结果新增 `rankScore`、`channels`、`ranking`；排序使用 `rankScore`，snippet 按新 token 定位。
+- 无答案查询不再被单字/子串噪声制造结果；长中文省略查询可命中（如“我下午想喝点冰的咖啡”命中冰美式咖啡会话）。
+
+### 阶段 2：SQLite FTS5 派生索引
+
+- `scripts/fts5_spike.py` 实测（生产库 72 个有正文会话、17.25MB 文本、245 万 token）：
+
+  | 配置 | 体积 | 查询中位数 | snippet/原位删除 |
+  |---|---|---|---|
+  | default FTS5 | 21.91 MB | 0.22 ms | 支持 |
+  | contentless | 6.27 MB | 0.23 ms | snippet 为 NULL；DELETE 不支持 |
+  | contentless + detail=none | 2.02 MB | 0.09 ms | snippet 为 NULL；DELETE 不支持 |
+
+  选择 default FTS5：可原位更新/删除并保留 snippet；contentless 需保存旧 token 或整库重建，暂不采用（体积差异已在脚本中可复测）。
+- `function_bridge/search_index.py` 维护派生文件 `<database>/search.db`（WAL、单写锁、schema/分词器版本 `SEARCH_INDEX_VERSION`，版本不匹配自动重建）：
+  - `sessions` 表保存 agent/sessionId/title/workspace/updatedAt/缓存指纹/body 长度/searchable/eventsCached；`docs` FTS5 表存正文 + 标题/workspace 的拉丁词与 CJK 2-gram。
+  - 增量同步：文件指纹未变跳过；变化则重建该行；缓存被删除、清空或 prune/tombstone/云记录消失后下次 ingest 同步删除索引行；`update_on_access` 只更新该会话一行。
+  - 钩子：`ingest()` 末尾（含 prune/tombstone/云快照合并结果，受 `deadline` 约束，失败只记 `searchIndex.error` 不影响入库）与 `update_on_access()`（单行）；`status()` 增加 `searchIndex`（体积、行数、meta）。
+  - 查询：`search_bodies(..., backend="auto"|"json"|"index")`；`auto` 优先走 FTS5（AND + OR 候选池 ≤400，再用同一 `retrieval.rank_documents` 重排），索引缺失/损坏/版本不符/纯单字 CJK 查询自动回退 JSON 扫描并标记 `searchDegraded`（强制 `index` 时）；`searchBackend` 标明 `sqlite-fts5` 或 `json-scan`。
+  - 等价性：固定 fixture 上 `json` 与 `index` 两个后端 top-k 完全一致（含中文省略、英文、无答案查询），单测覆盖。
+
+### 事件正文提取修复（覆盖缺口）
+
+- `normalise_event` 原先只识别 content part 的 `type == "text"`，WorkBuddy / CodeBuddy 使用 `input_text` / `output_text`，导致其本地缓存事件 `text` 为空、正文不可检索；现同时识别 `text | input_text | output_text` 及纯字符串 content。
+- 对生产库执行一次 `force_body=True` 重缓存后，可检索正文由 58 → 72（workbuddy 5→18、codebuddy 0→1）。
+
+### 安全与审计收紧
+
+- `redact.py` 新增 JSON 键值模式，覆盖 `{"password": "..."}` 等 WorkBuddy `rawInput` 合并文本。
+- `/v2/search` 审计不再落原始查询，只记 `queryLength` + 以 full token 为密钥的 `queryHmac`（16 hex）。
+- `/health` 只保留 `database.enabled`/`database.stale` 全局状态；详细计数、时间戳、索引体积在已鉴权并按 token 作用域过滤的 `/v2/database/status`。
+
+### 实测（2026-12-18 生产库）
+
+- 重新 `--ingest-now` + `force_body=True`：108 条记录（dsh 45、workbuddy 19、codebuddy 3、trae 29、orca 12）；覆盖报告（`scripts/eval_search.py --database E:\function\bridge\database`）：72 个可检索正文（66.7%）、36 个 metadata-only——dsh 24/45、workbuddy 18/19、codebuddy 1/3、trae 29/29、orca 0/12。
+- 生产 `search.db` 已生成（约 27MB，72 行），`/v2/database/status` 的 `searchIndex` 可见；`eval_search.py` fixture 指标与无答案误报保持通过。
+- 新增单测：`tests/test_retrieval.py` 10 项、`tests/test_search_index.py` 5 项；云端防误删新增 5 项；全量单测 156 项通过。

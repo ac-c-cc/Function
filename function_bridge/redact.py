@@ -17,6 +17,9 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|cookie)\s*[:=]\s*[^\s,;\"']{6,}"), r"\1=[REDACTED]"),
+    # JSON-quoted assignments: {"password": "hunter2-secret"} (workbuddy rawInput
+    # is merged into event text as JSON, which the unquoted pattern missed).
+    (re.compile(r'(?i)("(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|pwd|cookie)"\s*:\s*")([^"]{6,})(")'), r"\1[REDACTED]\3"),
     (re.compile(r"(?i)\bauthorization\s*[:=]\s*[^\r\n]{6,}"), "authorization: [REDACTED]"),
 ]
 

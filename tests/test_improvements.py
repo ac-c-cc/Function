@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from function_bridge.local_db import (  # noqa: E402
-    LocalDatabase, collect_dsh_events, rotate_log_if_needed,
+    LocalDatabase, collect_dsh_events, normalise_event, rotate_log_if_needed,
 )
 from function_bridge.redact import redact_event, redact_text  # noqa: E402
 from function_bridge.server import Bridge  # noqa: E402
@@ -47,6 +47,14 @@ class RedactTests(unittest.TestCase):
         for secret in ("abcdef1234567890", "ABCDEFGHIJKLMNOP", "ghp_", "hunter2-secret"):
             self.assertNotIn(secret, text)
         self.assertIn("normal sentence about bridge search", text)
+
+    def test_masks_json_quoted_credentials(self):
+        raw = '{"password": "hunter2-secret", "api_key": "sk-ABCDEFGHIJKLMNOP", "ok": true}'
+        text, count = redact_text(raw)
+        self.assertGreater(count, 0)
+        self.assertNotIn("hunter2-secret", text)
+        self.assertNotIn("sk-ABCDEFGHIJKLMNOP", text)
+        self.assertIn('"ok": true', text)
 
     def test_redact_event_handles_summary_and_messages(self):
         event = {
@@ -318,6 +326,19 @@ class CloudErrorTests(unittest.TestCase):
             with self.assertRaises(CloudError) as ctx:
                 _get_json("http://x", "token", 1.0)
             self.assertEqual(ctx.exception.code, "token_expired")
+
+
+class NormaliseEventTests(unittest.TestCase):
+    def test_workbuddy_input_and_output_text_parts(self):
+        row = {"id": "m1", "role": "assistant", "timestamp": 1, "content": [
+            {"type": "output_text", "text": "最终答复"},
+            {"type": "input_text", "text": "用户输入"},
+            {"type": "image_blob_ref", "text": "ignored"},
+        ]}
+        event = normalise_event("workbuddy", row)
+        self.assertEqual(event["text"], "最终答复\n用户输入")
+        self.assertEqual(normalise_event("workbuddy", {"role": "user", "content": "纯文本"})["text"],
+                         "纯文本")
 
 
 if __name__ == "__main__":
