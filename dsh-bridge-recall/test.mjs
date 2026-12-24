@@ -3,10 +3,13 @@ import {
   TOOL_NAME,
   apply,
   createToolDefinition,
+  ensureBridge,
   formatCandidates,
   formatToolResult,
   normalizeConfig,
   requestRecall,
+  resetEnsureState,
+  resolveEnsureTarget,
   resolveToken,
 } from './index.js'
 
@@ -110,5 +113,54 @@ apply({}, { enabled: true })
 
 // createToolDefinition exposes a stable name.
 assert.equal(createToolDefinition(cfg).name, 'bridge_recall')
+
+// P2: ensure runs before the first call and a network failure is retried once.
+{
+  const ensureCfg = normalizeConfig({ token: 'test-token', ensureTimeoutMs: 500, ensureCooldownMs: 0 })
+  const target = resolveEnsureTarget(ensureCfg, { FUNCTION_BRIDGE_REPO: 'R:/repo' })
+  assert.equal(target.repo, 'R:/repo')
+  assert.ok(target.python.includes('.venv'))
+
+  // Disabled / cooldown / missing python paths never throw.
+  assert.equal(ensureBridge(normalizeConfig({ ensureEnabled: false })).reason, 'disabled')
+  resetEnsureState()
+  const missing = ensureBridge(normalizeConfig({ pythonPath: 'Z:/nope/python.exe' }), { env: {} })
+  assert.equal(missing.reason, 'python_missing')
+
+  // Spawn is invoked with the client ensure command; exit code maps to ok.
+  resetEnsureState()
+  const calls = []
+  const fakeSpawn = (python, argv, opts) => {
+    calls.push({ python, argv, opts })
+    return { status: 0, stdout: '{"result":"ready","started":true}' }
+  }
+  const okEnsure = ensureBridge(ensureCfg, { spawn: fakeSpawn, env: {}, force: true })
+  assert.equal(okEnsure.ok, true)
+  assert.deepEqual(calls[0].argv, ['-m', 'function_bridge.client', 'ensure'])
+  assert.equal(calls[0].opts.windowsHide, true)
+
+  // Tool: first call ensures, network failure forces a second ensure and retries.
+  let ensureCount = 0
+  const ensureStub = (_cfg, opts = {}) => {
+    ensureCount += 1
+    return { ok: opts.force === true || ensureCount === 1, out: '{"result":"ready","started":true}' }
+  }
+  let fetchCalls = 0
+  const flakyFetch = async () => {
+    fetchCalls += 1
+    if (fetchCalls === 1) throw new TypeError('fetch failed')
+    return { ok: true, async json() { return { candidates: [] } } }
+  }
+  globalThis.fetch = flakyFetch
+  try {
+    const tool = createToolDefinition(normalizeConfig({ token: 't', ensureCooldownMs: 0 }), { ensure: ensureStub })
+    const text = await tool.execute({ query: '之前的桥设计' }, {})
+    assert.equal(ensureCount >= 2, true, 'ensure should run before and after the failure')
+    assert.equal(fetchCalls, 2)
+    assert.ok(text.includes('已自动启动'), text)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
 
 console.log('dsh-bridge-recall tests passed')

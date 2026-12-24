@@ -9,7 +9,9 @@
  * reported as a short tool status message.
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
 
 export const name = 'bridge-recall'
 export const inject = ['tools']
@@ -29,7 +31,20 @@ const DEFAULTS = Object.freeze({
   maxChars: 1600,
   timeoutMs: 5000,
   redact: false,
+  ensureEnabled: true,
+  ensureTimeoutMs: 4000,
+  ensureCooldownMs: 60000,
+  bridgeRepo: '',
+  bridgeRoot: '',
+  pythonPath: '',
 })
+
+const ensureState = { lastAt: 0, attempts: 0 }
+
+export function resetEnsureState() {
+  ensureState.lastAt = 0
+  ensureState.attempts = 0
+}
 
 function clampInt(value, low, high, fallback) {
   const n = Number(value)
@@ -55,6 +70,52 @@ export function normalizeConfig(raw) {
     maxChars: clampInt(input.maxChars, 200, 8000, DEFAULTS.maxChars),
     timeoutMs: clampInt(input.timeoutMs, 50, 30000, DEFAULTS.timeoutMs),
     redact: input.redact === true,
+    ensureEnabled: input.ensureEnabled !== false,
+    ensureTimeoutMs: clampInt(input.ensureTimeoutMs, 200, 30000, DEFAULTS.ensureTimeoutMs),
+    ensureCooldownMs: clampInt(input.ensureCooldownMs, 0, 600000, DEFAULTS.ensureCooldownMs),
+    bridgeRepo: typeof input.bridgeRepo === 'string' ? input.bridgeRepo.trim() : '',
+    bridgeRoot: typeof input.bridgeRoot === 'string' ? input.bridgeRoot.trim() : '',
+    pythonPath: typeof input.pythonPath === 'string' ? input.pythonPath.trim() : '',
+  }
+}
+
+/** Resolve the bridge checkout, database root and venv python used by ``ensure``. */
+export function resolveEnsureTarget(cfg, env = process.env) {
+  const repo = cfg.bridgeRepo || env.FUNCTION_BRIDGE_REPO || 'E:\\function\\bridge\\repo'
+  const root = cfg.bridgeRoot || env.FUNCTION_BRIDGE_ROOT || 'E:\\function\\bridge\\tmp\\bridge-root'
+  const python = cfg.pythonPath || env.FUNCTION_BRIDGE_PYTHON || join(repo, '.venv', 'Scripts', 'python.exe')
+  return { repo, root, python }
+}
+
+/**
+ * Idempotently make sure the local bridge is reachable.
+ * Returns ``{ ok, skipped?, reason?, code?, out? }``; never throws.
+ */
+export function ensureBridge(cfg, { spawn = spawnSync, env = process.env, force = false } = {}) {
+  if (!cfg.ensureEnabled) return { ok: false, skipped: true, reason: 'disabled' }
+  const now = Date.now()
+  if (!force && ensureState.lastAt && now - ensureState.lastAt < cfg.ensureCooldownMs) {
+    return { ok: true, skipped: true, reason: 'cooldown' }
+  }
+  ensureState.lastAt = now
+  ensureState.attempts += 1
+  const target = resolveEnsureTarget(cfg, env)
+  if (!existsSync(target.python)) {
+    return { ok: false, reason: 'python_missing', target }
+  }
+  try {
+    const result = spawn(target.python, ['-m', 'function_bridge.client', 'ensure'], {
+      cwd: target.repo,
+      env: { ...env, FUNCTION_BRIDGE_ROOT: target.root },
+      timeout: cfg.ensureTimeoutMs,
+      encoding: 'utf8',
+      windowsHide: true,
+    })
+    const code = typeof result?.status === 'number' ? result.status : null
+    const out = `${result?.stdout || ''}`.trim().slice(0, 400)
+    return { ok: code === 0, code, out, target, reason: code === 0 ? null : `exit_${code}` }
+  } catch (error) {
+    return { ok: false, reason: 'spawn_error', error: `${error?.name || 'Error'}: ${error?.message || error}`, target }
   }
 }
 
@@ -163,7 +224,8 @@ function buildEffectiveConfig(cfg, args) {
   }
 }
 
-export function createToolDefinition(cfg) {
+export function createToolDefinition(cfg, deps = {}) {
+  const ensure = typeof deps.ensure === 'function' ? deps.ensure : ensureBridge
   const definition = {
     name: TOOL_NAME,
     description:
@@ -203,14 +265,35 @@ export function createToolDefinition(cfg) {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
     },
-    timeoutMs: cfg.timeoutMs + 1000,
+    timeoutMs: cfg.timeoutMs + cfg.ensureTimeoutMs + 1000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const query = typeof args?.query === 'string' ? args.query.trim() : ''
       if (!query) return 'query 不能为空。'
       const effective = buildEffectiveConfig(cfg, args)
-      const result = await requestRecall(effective, query, { signal: exec?.signal })
-      return formatToolResult(result, effective)
+      // P2: before the first call of this process, make sure the bridge is up.
+      let ensured = { ok: false, skipped: true }
+      try {
+        ensured = ensure(effective)
+      } catch (error) {
+        ensured = { ok: false, reason: 'error', error: `${error?.name || 'Error'}: ${error?.message || error}` }
+      }
+      let result = await requestRecall(effective, query, { signal: exec?.signal })
+      let note = ''
+      if (!result.ok && (result.reason === 'network' || result.reason === 'http_error') && effective.ensureEnabled) {
+        let retried = false
+        try {
+          const again = ensure(effective, { force: true })
+          if (again && again.ok) {
+            result = await requestRecall(effective, query, { signal: exec?.signal })
+            retried = result.ok
+          }
+        } catch {
+          retried = false
+        }
+        note = retried ? '（已自动启动 Function bridge 并重试）' : '（本地 Function bridge 未能自动启动，请检查 bridge 仓库与 venv）'
+      }
+      return formatToolResult(result, effective) + note
     },
   }
   return definition

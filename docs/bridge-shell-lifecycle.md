@@ -1,6 +1,6 @@
 # 起壳停桥（Shell-start / Bridge-stop）设计
 
-> 状态：设计定稿（已并入独立评审修正）。**P0-1、P0-2、P1 已实现**（`client.py` 的 `ensure`/`stop`/`service-status` 与退出码、pid 锁、桥侧进程级自退），P2 未实施。
+> 状态：设计定稿（已并入独立评审修正）。**P0-1、P0-2、P1、P2 已实现**（`client.py` 的 `ensure`/`stop`/`service-status` 与退出码、pid 锁、桥侧进程级自退、DSH 插件首次调用前 ensure）。
 > 基准提交：`d1c4641`（2026-12-24）；`HEAD=2cb4580` 只多 `client.py` 5 行，不影响下列行号。
 
 ## 1. 角色划分
@@ -77,6 +77,14 @@
 - 在途计数：包装 `Handler.do_GET/do_POST`，排除 `/health` 与 `/v2/shutdown`。
 - E2E 实测：`--idle-exit-after 4 --auto-exit-min-uptime 2 --exit-ingest-timeout 0` → 2s 可用、11s 退出，`lastExitReason=idle-exit`、`lastExitIngestSkipped=true`。
 - 测试隔离提醒：`--database` 默认解析到仓库级 `database/`，与常驻实例共享；做自退实验时应显式指定 `--database <临时目录>`（`FUNCTION_BRIDGE_DATABASE`），否则退出记账会写进生产 manifest。
+
+已实现（P2，`dsh-bridge-recall`）：
+
+- 新配置项：`ensureEnabled`（默认 true）、`ensureTimeoutMs`（4000）、`ensureCooldownMs`（60000）、`bridgeRepo`/`bridgeRoot`/`pythonPath`（缺省读 `FUNCTION_BRIDGE_REPO`/`FUNCTION_BRIDGE_ROOT`/`FUNCTION_BRIDGE_PYTHON`）。
+- 每次 `execute` 前调用 `ensureBridge()`（同一进程内受 cooldown 约束，实际等价于“首次调用前 ensure”），执行 `<venv python> -m function_bridge.client ensure`，`windowsHide=true`、超时即放弃。
+- 召回因 `network`/`http_error` 失败时，强制再 ensure 一次并重试一次；成功则追加「已自动启动 Function bridge 并重试」，失败则提示检查仓库与 venv。
+- 工具总超时调整为 `timeoutMs + ensureTimeoutMs + 1000`，避免 ensure 挤占召回预算。
+- 行为约束：ensure 失败不影响工具返回格式，也不会重试轰炸（cooldown + 单次 force）。
 
 ### 3.4 壳（P0）
 
