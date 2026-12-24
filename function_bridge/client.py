@@ -87,7 +87,9 @@ def main() -> int:
     prompt = sub.add_parser("prompt")
     prompt.add_argument("session_id")
     prompt.add_argument("text")
-    prompt.add_argument("--mode", choices=["draft", "queue"], default="draft")
+    prompt.add_argument("--mode", choices=["draft", "queue", "submit"], default="draft")
+    prompt.add_argument("--ttl-ms", type=int, default=None,
+                        help="policy.ttlMs override (submit needs a long ttl; server caps at 10 min)")
     read = sub.add_parser("read")
     read.add_argument("session_id")
     read.add_argument("--scope", choices=["messages", "events", "summary"], default="messages")
@@ -159,6 +161,8 @@ def main() -> int:
             target = {"kind": "session", "sessionId": args.session_id}
             action = {"type": "delete_session", "sessionId": args.session_id, "intent": "trash", "dryRun": True}
         request = envelope(args.token, args.agent, target, action, dry_run=args.command == "delete-dry-run")
+        if args.command == "prompt" and args.ttl_ms:
+            request["policy"]["ttlMs"] = args.ttl_ms
         result = call(args.base, args.token, "POST", "/request", request)
         if args.wait and isinstance(result, dict) and result.get("id"):
             for _ in range(30):
