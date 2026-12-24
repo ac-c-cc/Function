@@ -594,6 +594,9 @@ class LocalDatabase:
         self.trigger_config: dict[str, Any] = {"mode": "on-agent-launch"}
         self.launch_watch = "disabled"      # disabled | running | stopped | stopped-no-agents
         self.last_exit_ingest_at: str | None = None
+        self.last_process_exit_ingest_at: str | None = None
+        self.last_exit_reason: str | None = None
+        self.last_exit_ingest_skipped: bool = False
         self._on_activity: Callable[[], None] | None = None
         # Optional pre-refresh hook that syncs bridge-owned Trae cloud
         # snapshots; enabled by the server when --trae-cloud-import is set.
@@ -1082,6 +1085,22 @@ class LocalDatabase:
         except OSError:
             pass
 
+    def note_process_exit(self, reason: str, *, skipped: bool = False) -> None:
+        """Record why the process exited (bridge-exit / no-agent-exit / idle-exit).
+
+        ``skipped`` means the bounded final ingest did not run (for example
+        ``--exit-ingest-timeout 0``); in that case the legacy
+        ``lastExitIngestAt`` semantics are left untouched and only the new
+        process-level fields are written.
+        """
+        self.last_exit_reason = reason
+        self.last_exit_ingest_skipped = skipped
+        fields: dict[str, Any] = {"lastExitReason": reason, "lastExitIngestSkipped": skipped}
+        if not skipped:
+            self.last_process_exit_ingest_at = utc_now()
+            fields["lastProcessExitIngestAt"] = self.last_process_exit_ingest_at
+        self._touch_manifest(**fields)
+
     def _touch_manifest(self, **fields: Any) -> None:
         try:
             doc = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1467,6 +1486,9 @@ class LocalDatabase:
             "trigger": dict(self.trigger_config),
             "launchWatch": self.launch_watch,
             "lastExitIngestAt": self.last_exit_ingest_at,
+            "lastProcessExitIngestAt": self.last_process_exit_ingest_at,
+            "lastExitReason": self.last_exit_reason,
+            "lastExitIngestSkipped": self.last_exit_ingest_skipped,
             "lastCloudSync": manifest.get("lastCloudSync"),
             "logBytes": {
                 "ingest": self.log_path.stat().st_size if self.log_path.is_file() else 0,

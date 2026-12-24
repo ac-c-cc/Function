@@ -1,6 +1,6 @@
 # 起壳停桥（Shell-start / Bridge-stop）设计
 
-> 状态：设计定稿（已并入独立评审修正）。**P0-1 已实现**（`client.py` 的 `ensure` / `stop` / `service-status` 与退出码），其余阶段未实施。
+> 状态：设计定稿（已并入独立评审修正）。**P0-1、P0-2、P1 已实现**（`client.py` 的 `ensure`/`stop`/`service-status` 与退出码、pid 锁、桥侧进程级自退），P2 未实施。
 > 基准提交：`d1c4641`（2026-12-24）；`HEAD=2cb4580` 只多 `client.py` 5 行，不影响下列行号。
 
 ## 1. 角色划分
@@ -67,6 +67,16 @@
 | `--idle-exit-after` | 0（关） | 无请求超时自退，可与上者叠加 |
 
 默认关闭 ⇒ 现有行为字节级不变。
+
+已实现（P1）：
+
+- 参数：`--exit-when-no-agents`（布尔）、`--no-agent-grace`（20s）、`--auto-exit-min-uptime`（60s）、`--idle-exit-after`（0=关）。
+- 判定：`_auto_exit_decision()` 纯函数（单测覆盖）——min-uptime → 在途/写者 → 静默 30s → `15s+grace`（no-agent）或 `idle`。
+- 载体：daemon 线程，只调 `server.shutdown()`（与 `/v2/shutdown` 同路径）；退出原因经 `reason_box` 传入 `_bounded_exit`，并在 `ingest-log.jsonl` 记 `auto_exit`。
+- 记账：`manifest` 新增 `lastExitReason`、`lastExitIngestSkipped`、`lastProcessExitIngestAt`（仅实际收尾时写）；`lastExitIngestAt` 旧语义不变。
+- 在途计数：包装 `Handler.do_GET/do_POST`，排除 `/health` 与 `/v2/shutdown`。
+- E2E 实测：`--idle-exit-after 4 --auto-exit-min-uptime 2 --exit-ingest-timeout 0` → 2s 可用、11s 退出，`lastExitReason=idle-exit`、`lastExitIngestSkipped=true`。
+- 测试隔离提醒：`--database` 默认解析到仓库级 `database/`，与常驻实例共享；做自退实验时应显式指定 `--database <临时目录>`（`FUNCTION_BRIDGE_DATABASE`），否则退出记账会写进生产 manifest。
 
 ### 3.4 壳（P0）
 

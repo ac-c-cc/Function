@@ -42,6 +42,7 @@ try:  # package import (`python -m function_bridge.server`)
         DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event, _merge_parts_by_time, collect_tail_events,
+        agent_pids, process_snapshot,
     )
     from .trae_cloud import sync_trae_cloud
     from .workbuddy_cloud import sync_workbuddy_cloud
@@ -62,6 +63,7 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
         DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
         normalise_event, _merge_parts_by_time, collect_tail_events,
+        agent_pids, process_snapshot,
     )
     from trae_cloud import sync_trae_cloud
     from workbuddy_cloud import sync_workbuddy_cloud
@@ -1469,8 +1471,103 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not_found"})
 
 
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _install_inflight_counter() -> None:
+    """Count in-flight business requests (``/health`` and ``/v2/shutdown`` excluded)."""
+    if getattr(Handler, "_inflight_installed", False):
+        return
+    Handler.inflight = 0  # type: ignore[attr-defined]
+    Handler._inflight_installed = True  # type: ignore[attr-defined]
+    for name in ("do_GET", "do_POST"):
+        original = getattr(Handler, name)
+
+        def wrapper(self: Any, _original: Any = original) -> Any:
+            path = (self.path or "").split("?", 1)[0]
+            if path in ("/health", "/v2/shutdown"):
+                return _original(self)
+            with _INFLIGHT_LOCK:
+                Handler.inflight += 1
+            try:
+                return _original(self)
+            finally:
+                with _INFLIGHT_LOCK:
+                    Handler.inflight -= 1
+
+        setattr(Handler, name, wrapper)
+
+
+def _auto_exit_decision(now: float, started: float, no_agents_since: float | None,
+                        last_activity: float, inflight: int, writer_busy: bool, *,
+                        exit_when_no_agents: bool, no_agent_grace: float,
+                        idle_exit_after: float, min_uptime: float) -> str | None:
+    """Pure process-level exit decision; returns the reason or ``None``."""
+    if now - started < min_uptime:
+        return None
+    if inflight > 0 or writer_busy:
+        return None
+    quiet = last_activity <= 0 or (now - last_activity) >= 30.0
+    if exit_when_no_agents and no_agents_since is not None:
+        window = 15.0 + max(0.0, no_agent_grace)
+        if (now - no_agents_since) >= window and quiet:
+            return "no-agent-exit"
+    if idle_exit_after > 0:
+        reference = max(started, last_activity if last_activity > 0 else 0.0)
+        if (now - reference) >= idle_exit_after:
+            return "idle-exit"
+    return None
+
+
+def _start_auto_exit(server: ThreadingHTTPServer, db: LocalDatabase | None,
+                     args: Any, reason_box: dict[str, str]) -> threading.Thread | None:
+    """Daemon thread that only calls ``server.shutdown()`` (same path as /v2/shutdown)."""
+    if not args.exit_when_no_agents and args.idle_exit_after <= 0:
+        return None
+    started = time.time()
+
+    def loop() -> None:
+        no_agents_since: float | None = None
+        while True:
+            time.sleep(1.0)
+            now = time.time()
+            if args.exit_when_no_agents:
+                snapshot = agent_pids(process_snapshot())
+                if any(pids for pids in snapshot.values()):
+                    no_agents_since = None
+                elif no_agents_since is None:
+                    no_agents_since = now
+            with _INFLIGHT_LOCK:
+                inflight = int(getattr(Handler, "inflight", 0))
+            last_activity = float(getattr(db, "last_activity", 0.0) or 0.0) if db is not None else 0.0
+            writer_busy = bool(getattr(db, "_writer_busy", False))
+            reason = _auto_exit_decision(
+                now, started, no_agents_since, last_activity, inflight, writer_busy,
+                exit_when_no_agents=args.exit_when_no_agents,
+                no_agent_grace=args.no_agent_grace,
+                idle_exit_after=args.idle_exit_after,
+                min_uptime=args.auto_exit_min_uptime,
+            )
+            if reason is None:
+                continue
+            reason_box["reason"] = reason
+            if db is not None:
+                try:
+                    db._log({"at": utc_now(), "reason": "auto_exit", "why": reason,
+                             "inflight": inflight})
+                except BaseException:
+                    pass
+            server.shutdown()
+            return
+
+    thread = threading.Thread(target=loop, name="auto-exit", daemon=True)
+    thread.start()
+    return thread
+
+
 def _bounded_exit(db: LocalDatabase | None, watcher: AgentLaunchWatcher | None,
-                  server: ThreadingHTTPServer, timeout: float) -> None:
+                  server: ThreadingHTTPServer, timeout: float,
+                  reason: str = "bridge-exit") -> None:
     """Best-effort shutdown: stop watcher, bounded final ingest, close server.
 
     The total budget is ``timeout`` seconds (0 disables the final ingest).
@@ -1478,6 +1575,7 @@ def _bounded_exit(db: LocalDatabase | None, watcher: AgentLaunchWatcher | None,
     is recorded as ``bridge_exit_ingest_failed``; the server still closes.
     """
     deadline = time.time() + timeout if timeout > 0 else None
+    ingested = False
     try:
         if watcher is not None:
             watcher.stop()
@@ -1485,13 +1583,16 @@ def _bounded_exit(db: LocalDatabase | None, watcher: AgentLaunchWatcher | None,
             remaining = max(0.0, deadline - time.time())
             if remaining > 0:
                 try:
-                    db.ingest(reason="bridge-exit", force_body=False,
+                    db.ingest(reason=reason, force_body=False,
                               lock_timeout=min(2.0, remaining),
                               deadline=deadline,
                               busy_wait=min(1.0, remaining))
+                    ingested = True
                 except BaseException as error:  # includes a second Ctrl+C
                     db._log({"at": utc_now(), "reason": "bridge_exit_ingest_failed",
                              "error": f"{type(error).__name__}: {error}"})
+        if db is not None:
+            db.note_process_exit(reason, skipped=not ingested)
     finally:
         server.server_close()
 
@@ -1532,6 +1633,14 @@ def main() -> int:
                         help="run one bulk ingest and exit (no HTTP server, no token needed)")
     parser.add_argument("--exit-ingest-timeout", type=float, default=5.0,
                         help="total seconds for the bounded final ingest on SIGINT/SIGTERM (0 disables)")
+    parser.add_argument("--exit-when-no-agents", action="store_true",
+                        help="exit once no agent process has been seen for a while (default: off)")
+    parser.add_argument("--no-agent-grace", type=float, default=20.0,
+                        help="extra seconds after the 15s no-agent window (default 20)")
+    parser.add_argument("--auto-exit-min-uptime", type=float, default=60.0,
+                        help="minimum process uptime before any auto-exit (default 60)")
+    parser.add_argument("--idle-exit-after", type=float, default=0.0,
+                        help="exit after this many idle seconds without business requests (0 = off)")
     args = parser.parse_args()
 
     token = os.environ.get("FUNCTION_BRIDGE_TOKEN")
@@ -1623,12 +1732,18 @@ def main() -> int:
         agent_tokens=agent_tokens or None,
     )
     Handler.bridge = bridge
+    _install_inflight_counter()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     if watcher is not None:
         watcher.start()
         # The watcher stops itself when every agent has exited; any subsequent
         # HTTP activity re-arms it so a later agent launch is still detected.
         db._on_activity = watcher.ensure_running
+    reason_box = {"reason": "bridge-exit"}
+    if _start_auto_exit(server, db, args, reason_box) is not None:
+        print(f"auto-exit enabled: no-agents={args.exit_when_no_agents} "
+              f"grace={args.no_agent_grace}s idle={args.idle_exit_after}s "
+              f"min-uptime={args.auto_exit_min_uptime}s")
     print(f"function-bridge listening on http://{args.host}:{args.port}")
 
     def _handle_term(signum: int, frame: Any) -> None:
@@ -1648,7 +1763,8 @@ def main() -> int:
         pass
     finally:
         try:
-            _bounded_exit(db, watcher, server, max(0.0, float(args.exit_ingest_timeout)))
+            _bounded_exit(db, watcher, server, max(0.0, float(args.exit_ingest_timeout)),
+                          reason=reason_box["reason"])
         except KeyboardInterrupt:
             pass
     return 0
