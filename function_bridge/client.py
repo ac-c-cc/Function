@@ -83,6 +83,71 @@ def split_base(base: str) -> tuple[str, int]:
     return parts.hostname or "127.0.0.1", parts.port or 8765
 
 
+BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def lock_path(root: Path) -> Path:
+    return root / "bridge.pid"
+
+
+def read_lock(root: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(lock_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("pid"), int):
+        return data
+    return None
+
+
+def write_lock(root: Path, pid: int, port: int) -> None:
+    payload = {"pid": pid, "port": port, "startedAt": utc_now()}
+    temp = lock_path(root).with_suffix(".tmp")
+    temp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(temp, lock_path(root))
+
+
+def clear_lock(root: Path) -> None:
+    try:
+        lock_path(root).unlink()
+    except OSError:
+        pass
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def wait_ready(base: str, timeout: float) -> dict[str, Any] | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        health = probe_health(base)
+        if isinstance(health, dict) and health.get("service") == "function-bridge":
+            return health
+        time.sleep(0.25)
+    return None
+
+
 def resolve_token(args: argparse.Namespace, root: Path | None) -> str | None:
     if args.token:
         return args.token
@@ -119,6 +184,20 @@ def cmd_ensure(args: argparse.Namespace) -> int:
     if not token:
         print("token required: set FUNCTION_BRIDGE_TOKEN or place token.txt under --root", file=sys.stderr)
         return 2
+    if root is not None:
+        lock = read_lock(root)
+        if lock is not None:
+            if pid_alive(int(lock["pid"])):
+                health = wait_ready(args.base, args.timeout)
+                if health is not None:
+                    print(json.dumps({"result": "ready", "port": port, "pid": lock["pid"],
+                                      "started": False, "source": "pid-lock"}, ensure_ascii=False))
+                    return 0
+                print(json.dumps({"result": "timeout", "port": port, "pid": lock["pid"],
+                                  "hint": "another ensure is still starting (pid lock held)"},
+                                 ensure_ascii=False), file=sys.stderr)
+                return 4
+            clear_lock(root)
     command = [sys.executable, "-m", "function_bridge.server", "--port", str(port)]
     if root is not None:
         command += ["--root", str(root)]
@@ -132,21 +211,33 @@ def cmd_ensure(args: argparse.Namespace) -> int:
     err = open(root / "server.err.log", "ab") if root is not None else subprocess.DEVNULL
     flags = 0
     if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    process = subprocess.Popen(command, cwd=str(repo), env=env, stdout=out, stderr=err,
-                               stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                 | BREAKAWAY_FROM_JOB)
+    try:
+        process = subprocess.Popen(command, cwd=str(repo), env=env, stdout=out, stderr=err,
+                                   stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    except OSError:
+        # Some hosts disallow breakaway from their job object; retry inside it.
+        if flags & BREAKAWAY_FROM_JOB:
+            flags &= ~BREAKAWAY_FROM_JOB
+            process = subprocess.Popen(command, cwd=str(repo), env=env, stdout=out, stderr=err,
+                                       stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+        else:
+            raise
+    if root is not None:
+        write_lock(root, process.pid, port)
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         health = probe_health(args.base)
         if isinstance(health, dict) and health.get("service") == "function-bridge":
-            if root is not None:
-                (root / "bridge.pid").write_text(str(process.pid), encoding="utf-8")
             print(json.dumps({"result": "ready", "port": port, "pid": process.pid, "started": True},
                              ensure_ascii=False))
             return 0
         if process.poll() is not None:
             break
         time.sleep(0.25)
+    if root is not None:
+        clear_lock(root)
     print(json.dumps({"result": "timeout", "port": port, "pid": process.pid,
                       "hint": "see server.err.log under --root"}, ensure_ascii=False), file=sys.stderr)
     return 4
@@ -170,6 +261,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         if probe_health(args.base, timeout=0.5) is None:
+            if root is not None:
+                clear_lock(root)
             print(json.dumps({"result": "stopped", "shutdown": result}, ensure_ascii=False))
             return 0
         time.sleep(0.25)

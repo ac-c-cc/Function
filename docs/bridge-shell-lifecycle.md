@@ -88,8 +88,8 @@ python -m function_bridge.client stop   [--root DIR] [--timeout 8]
 
 实现约束：
 
-- **单实例互斥以 pid 锁文件为权威**（端口在 Windows 不互斥；现有 `.write.lock` 是数据库写锁，按次持有，不能兼任）。
-- 启动时捕获 `ThreadingHTTPServer(...)`（1626）的 `OSError` 映射为退出码 3/4；就绪判定只用免鉴权 `/health`（1142）。
+- **单实例互斥以 pid 锁文件为权威**（P0-2 已实现）：`<root>/bridge.pid` 存 `{pid, port, startedAt}`，ensure 先查锁——pid 存活则只等就绪（`source=pid-lock`），pid 已死则清陈旧锁再启动；`stop` 成功后清锁。端口在 Windows 不互斥，不能当锁。
+- 启动时用 `CREATE_BREAKAWAY_FROM_JOB` 尝试脱离调用方 job（失败则回退），并捕获 `ThreadingHTTPServer(...)`（1626）的 `OSError` 映射为退出码 3/4；就绪判定只用免鉴权 `/health`（1142）。
 - `client.main()` 需按响应/网络错误返回非 0（176 现在恒 0），否则 `stop` 的退出码 5 拿不到。
 - 壳内禁止：定时器、巡检循环、后台线程、Run 键、进程树绑定。
 
