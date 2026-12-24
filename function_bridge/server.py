@@ -41,7 +41,7 @@ try:  # package import (`python -m function_bridge.server`)
         DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_REARM_GRACE,
         DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
-        normalise_event,
+        normalise_event, _merge_parts_by_time, collect_tail_events,
     )
     from .trae_cloud import sync_trae_cloud
     from .workbuddy_cloud import sync_workbuddy_cloud
@@ -61,7 +61,7 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
         DEFAULT_CACHE_MAX_EVENTS, DEFAULT_MIN_INTERVAL, DEFAULT_REARM_GRACE,
         DEFAULT_TICK,
         AgentLaunchWatcher, LocalDatabase, collect_events, default_database_root,
-        normalise_event,
+        normalise_event, _merge_parts_by_time, collect_tail_events,
     )
     from trae_cloud import sync_trae_cloud
     from workbuddy_cloud import sync_workbuddy_cloud
@@ -760,8 +760,12 @@ class Bridge:
 
         # Database first. A hit is pure: no source stat, no source read, no
         # write. A miss reads the source and immediately writes that session
-        # back into the database ("access may update").
-        cached = self.db.read_cached(agent, record.canonical_id) if self.db else None
+        # back into the database ("access may update"). Tail reads bypass the
+        # cache: a cached body is a head-scanned prefix, so its "tail" is the
+        # tail of that prefix rather than the tail of the live session.
+        tail_mode = order == "tail"
+        cached = (None if tail_mode or not self.db
+                  else self.db.read_cached(agent, record.canonical_id))
         database_updated = False
         if cached is not None:
             events = list(cached["events"])
@@ -782,6 +786,11 @@ class Bridge:
                     capped.append(event)
                     used += len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
                 events = capped
+        elif tail_mode:
+            events, scanned, partial_last_line, truncated_by = collect_tail_events(
+                record, max_scan)
+            source = "agent-ndjson-tail"
+            cached_at = None
         else:
             events, scanned, partial_last_line, truncated_by = collect_events(record, max_scan)
             source = "agent-ndjson"
@@ -791,6 +800,10 @@ class Bridge:
                     agent, record, events, scanned=scanned,
                     partial=partial_last_line, truncated=truncated_by)
 
+        if cached is not None and len(record.parts) > 1:
+            # Bodies cached before the chronology fix keep the old part
+            # concatenation order; re-sort so offset/tail stay time-ordered.
+            events = _merge_parts_by_time(events)
         if partial_last_line:
             warnings.append("partial_last_line_ignored")
         if record.fidelity == "turn-summary":

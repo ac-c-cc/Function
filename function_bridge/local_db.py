@@ -310,6 +310,33 @@ def normalise_event(agent: str, row: dict[str, Any], fidelity: str = "full") -> 
     return event
 
 
+def _event_time(value: Any) -> float | None:
+    """Best-effort epoch seconds for an event's ``at`` field.
+
+    Accepts epoch seconds/milliseconds (int/float/numeric string) and ISO
+    strings. Returns ``None`` when the value cannot be interpreted, so callers
+    can keep such events in their original order instead of guessing.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            try:
+                number = datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+            return number
+    # Millisecond timestamps are ~1e12; anything this large is ms, not seconds.
+    return number / 1000.0 if number > 1e11 else number
+
+
 def collect_events(record: SessionRecord, max_scan_bytes: int = DEFAULT_CACHE_SCAN_CAP
                    ) -> tuple[list[dict[str, Any]], int, bool, str | None]:
     """Read + normalise a session's NDJSON parts (bounded, on miss/ingest only).
@@ -375,7 +402,85 @@ def collect_events(record: SessionRecord, max_scan_bytes: int = DEFAULT_CACHE_SC
             continue
         if truncated_by:
             break
+    if len(locations) > 1 and events:
+        events = _merge_parts_by_time(events)
     return events, scanned, partial_last_line, truncated_by
+
+
+def collect_tail_events(record: SessionRecord,
+                        max_scan_bytes: int = DEFAULT_CACHE_SCAN_CAP
+                        ) -> tuple[list[dict[str, Any]], int, bool, str | None]:
+    """Read the live tail of a session's NDJSON parts.
+
+    A head scan is capped at ``max_scan_bytes`` (8 MiB by default), so for a
+    long session the "last``offset`` events of the scanned prefix are not the
+    last events of the session. Reading backwards from EOF keeps ``order=tail``
+    honest without raising the budget.
+    """
+    events: list[dict[str, Any]] = []
+    scanned = 0
+    partial_first_line = False
+    truncated_by: str | None = None
+    locations = [p.location for p in record.parts if p.role in {"primary", "snapshot"}]
+    if not locations:
+        locations = [record.primary_location] if record.primary_location else []
+    for location in locations:
+        path = Path(location)
+        if not path.is_file():
+            continue
+        remaining = max_scan_bytes - scanned
+        if remaining <= 0:
+            truncated_by = truncated_by or "scanCap"
+            break
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as handle:
+                start = max(0, size - remaining)
+                handle.seek(start)
+                blob = handle.read()
+        except OSError:
+            continue
+        if start > 0:
+            # Drop the first, likely partial, line at the seek boundary.
+            newline = blob.find(b"\n")
+            if newline == -1:
+                partial_first_line = True
+                scanned += len(blob)
+                continue
+            blob = blob[newline + 1:]
+            truncated_by = truncated_by or "scanCap"
+        scanned += len(blob)
+        for line in blob.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                events.append(normalise_event(record.agent, row, record.fidelity))
+    if len(locations) > 1 and events:
+        events = _merge_parts_by_time(events)
+    return events, scanned, partial_first_line, truncated_by
+
+
+def _merge_parts_by_time(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order a multi-part session chronologically.
+
+    Parts are concatenated in path order, and a session's subagent logs are
+    often much older than the live tail of the main log, so ``offset``/``tail``
+    over the raw concatenation does not line up with real time. Sorting by the
+    event timestamp (stable; timestamp-less events keep their relative order at
+    the end) makes windows correspond to the timeline again.
+    """
+    stamped = [_event_time(event.get("at")) for event in events]
+    if not any(stamp is not None for stamp in stamped):
+        return events
+    order = sorted(
+        range(len(events)),
+        key=lambda index: (stamped[index] is None, stamped[index] or 0.0, index),
+    )
+    return [events[index] for index in order]
 
 
 def rotate_log_if_needed(path: Path, max_bytes: int = DEFAULT_LOG_MAX_BYTES,

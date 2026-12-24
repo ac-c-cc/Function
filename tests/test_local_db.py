@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from function_bridge import local_db  # noqa: E402
 from function_bridge.local_db import (  # noqa: E402
-    AgentLaunchWatcher, LocalDatabase, collect_events, normalise_event,
+    AgentLaunchWatcher, LocalDatabase, collect_events, collect_tail_events,
+    normalise_event,
 )
 from function_bridge.server import Bridge  # noqa: E402
 from function_bridge.session_index import AGENT_IDS, SessionIndex  # noqa: E402
@@ -371,6 +372,34 @@ class DatabaseTests(unittest.TestCase):
         events, scanned, partial, truncated = collect_events(rec)
         self.assertEqual(len(events), 3)
         self.assertTrue(partial)
+
+    def test_multipart_read_is_chronological(self):
+        """Subagent parts must not break offset/tail chronology.
+
+        Parts are concatenated in path order and subagent logs are usually much
+        older than the main log's tail, so the merged stream has to be sorted by
+        event time for ``offset``/``order=tail`` to match the timeline.
+        """
+        path = self._seed(UUID, "main", n=3)
+        sub_dir = path.parent / UUID / "subagents"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "agent-old.jsonl").write_text("\n".join(json.dumps({
+            "type": "message", "role": "assistant",
+            "timestamp": 1600000000000 + i,
+            "content": [{"type": "text", "text": f"old-{i}"}],
+        }, ensure_ascii=False) for i in range(2)) + "\n", encoding="utf-8")
+        self.index.refresh(agents=["workbuddy"])
+        rec = self.index.get("workbuddy", UUID)
+        self.assertGreater(len(rec.parts), 1)
+        events, _, _, _ = collect_tail_events(rec)
+        stamps = [event["at"] for event in events]
+        self.assertEqual(stamps, sorted(stamps))
+        self.assertEqual(events[-1]["text"], "main-2")
+        merged = local_db._merge_parts_by_time([
+            {"at": 1700000000000, "text": "main"},
+            {"at": 1600000000000, "text": "old"},
+        ])
+        self.assertEqual([event["text"] for event in merged], ["old", "main"])
 
     def test_concurrent_rearm_starts_only_one_thread(self):
         self.db.ingest(reason="manual")
