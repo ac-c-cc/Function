@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
+import subprocess
+import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +61,132 @@ def envelope(token: str, agent: str, target: dict[str, Any], action: dict[str, A
     }
 
 
+def probe_health(base: str, timeout: float = 1.0) -> dict[str, Any] | None:
+    """Unauthenticated /health probe; None when the server is unreachable."""
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+
+
+def port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def split_base(base: str) -> tuple[str, int]:
+    parts = urllib.parse.urlsplit(base)
+    return parts.hostname or "127.0.0.1", parts.port or 8765
+
+
+def resolve_token(args: argparse.Namespace, root: Path | None) -> str | None:
+    if args.token:
+        return args.token
+    candidates: list[Path] = []
+    if args.token_file:
+        candidates.append(Path(args.token_file))
+    if root is not None:
+        candidates.append(root / "token.txt")
+    for path in candidates:
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return None
+
+
+def cmd_ensure(args: argparse.Namespace) -> int:
+    """Idempotent start: probe, then start detached and wait for readiness."""
+    host, port = split_base(args.base)
+    health = probe_health(args.base)
+    if isinstance(health, dict) and health.get("service") == "function-bridge":
+        print(json.dumps({"result": "ready", "port": port, "pid": health.get("pid")}, ensure_ascii=False))
+        return 0
+    if port_open(host, port):
+        print(json.dumps({"result": "conflict", "port": port,
+                          "hint": "port is served by another process (not function-bridge)"},
+                         ensure_ascii=False), file=sys.stderr)
+        return 3
+    root = Path(args.root).expanduser() if args.root else (
+        Path(os.environ["FUNCTION_BRIDGE_ROOT"]).expanduser() if os.environ.get("FUNCTION_BRIDGE_ROOT") else None)
+    token = resolve_token(args, root)
+    if not token:
+        print("token required: set FUNCTION_BRIDGE_TOKEN or place token.txt under --root", file=sys.stderr)
+        return 2
+    command = [sys.executable, "-m", "function_bridge.server", "--port", str(port)]
+    if root is not None:
+        command += ["--root", str(root)]
+    command += ["--allow-agents", *args.allow_agents]
+    env = dict(os.environ)
+    env["FUNCTION_BRIDGE_TOKEN"] = token
+    repo = Path(__file__).resolve().parent.parent
+    if root is not None:
+        root.mkdir(parents=True, exist_ok=True)
+    out = open(root / "server.out.log", "ab") if root is not None else subprocess.DEVNULL
+    err = open(root / "server.err.log", "ab") if root is not None else subprocess.DEVNULL
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    process = subprocess.Popen(command, cwd=str(repo), env=env, stdout=out, stderr=err,
+                               stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        health = probe_health(args.base)
+        if isinstance(health, dict) and health.get("service") == "function-bridge":
+            if root is not None:
+                (root / "bridge.pid").write_text(str(process.pid), encoding="utf-8")
+            print(json.dumps({"result": "ready", "port": port, "pid": process.pid, "started": True},
+                             ensure_ascii=False))
+            return 0
+        if process.poll() is not None:
+            break
+        time.sleep(0.25)
+    print(json.dumps({"result": "timeout", "port": port, "pid": process.pid,
+                      "hint": "see server.err.log under --root"}, ensure_ascii=False), file=sys.stderr)
+    return 4
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser() if getattr(args, "root", None) else (
+        Path(os.environ["FUNCTION_BRIDGE_ROOT"]).expanduser() if os.environ.get("FUNCTION_BRIDGE_ROOT") else None)
+    token = resolve_token(args, root)
+    if not token:
+        print("FUNCTION_BRIDGE_TOKEN is required", file=sys.stderr)
+        return 2
+    try:
+        result = call(args.base, token, "POST", "/v2/shutdown", {})
+    except (urllib.error.URLError, TimeoutError, OSError):
+        result = {"ok": True, "note": "server already unreachable"}
+    except ValueError:
+        print(json.dumps({"result": "stop-failed", "hint": "port is served by a non-bridge process"},
+                         ensure_ascii=False), file=sys.stderr)
+        return 5
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        if probe_health(args.base, timeout=0.5) is None:
+            print(json.dumps({"result": "stopped", "shutdown": result}, ensure_ascii=False))
+            return 0
+        time.sleep(0.25)
+    print(json.dumps({"result": "stop-failed", "shutdown": result,
+                      "hint": "still serving /health after timeout"}, ensure_ascii=False), file=sys.stderr)
+    return 5
+
+
+def cmd_service_status(args: argparse.Namespace) -> int:
+    health = probe_health(args.base)
+    payload: dict[str, Any] = {"running": health is not None, "health": health}
+    if health is not None and args.token:
+        payload["database"] = call(args.base, args.token, "GET", "/v2/database/status")
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if health is not None else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=os.environ.get("FUNCTION_BRIDGE_URL", "http://127.0.0.1:8765"))
@@ -101,6 +231,17 @@ def main() -> int:
     read.add_argument("--include-trash", action="store_true")
     delete = sub.add_parser("delete-dry-run")
     delete.add_argument("session_id")
+    ensure = sub.add_parser("ensure", help="idempotent start: probe, start detached, wait for readiness")
+    ensure.add_argument("--root")
+    ensure.add_argument("--token-file")
+    ensure.add_argument("--timeout", type=float, default=5.0)
+    ensure.add_argument("--allow-agents", nargs="*",
+                        default=["dsh", "trae", "workbuddy", "codebuddy", "orca"])
+    stop = sub.add_parser("stop", help="graceful shutdown and wait until /health is gone")
+    stop.add_argument("--root")
+    stop.add_argument("--token-file")
+    stop.add_argument("--timeout", type=float, default=8.0)
+    sub.add_parser("service-status", help="probe /health without a token; exit 1 when down")
 
     # Accept --wait either before or after the subcommand. SUPPRESS prevents a
     # sub-parser default from overwriting a value already set by the root parser.
@@ -108,6 +249,12 @@ def main() -> int:
         subparser.add_argument("--wait", action="store_true", default=argparse.SUPPRESS)
 
     args = parser.parse_args()
+    if args.command == "ensure":
+        return cmd_ensure(args)
+    if args.command == "stop":
+        return cmd_stop(args)
+    if args.command == "service-status":
+        return cmd_service_status(args)
     if args.command != "health" and not args.token:
         print("FUNCTION_BRIDGE_TOKEN is required", file=os.sys.stderr)
         return 2

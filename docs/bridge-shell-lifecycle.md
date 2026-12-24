@@ -1,6 +1,6 @@
 # 起壳停桥（Shell-start / Bridge-stop）设计
 
-> 状态：设计定稿（已并入独立评审修正），未实施。本文只描述设计，不含代码改动。
+> 状态：设计定稿（已并入独立评审修正）。**P0-1 已实现**（`client.py` 的 `ensure` / `stop` / `service-status` 与退出码），其余阶段未实施。
 > 基准提交：`d1c4641`（2026-12-24）；`HEAD=2cb4580` 只多 `client.py` 5 行，不影响下列行号。
 
 ## 1. 角色划分
@@ -75,6 +75,16 @@
 | `ensure` | `/health` → 必要时 `Start-Process` → 就绪轮询（250ms，≤5s）；返回 `ready/conflict/no-token/timeout` | 0 / 3 / 2 / 4 |
 | `status` | 读 `/health` + `/v2/database/status`，输出运行状态、linger 标记、上次退出原因 | 0 |
 | `stop` | `POST /v2/shutdown`（full token）+ 等待 ≤8s | 0 / 5 |
+
+已实现的调用方式（P0-1）：
+
+```text
+python -m function_bridge.client ensure [--root DIR] [--token-file F] [--timeout 5]
+python -m function_bridge.client service-status   # 0=运行中 / 1=未运行（免 token）
+python -m function_bridge.client stop   [--root DIR] [--timeout 8]
+```
+
+实测退出码：`0` ready/stopped、`1` 未运行、`2` 缺 token、`3` 端口被非桥进程占用、`5` 停止失败（端口上是非桥服务）；`4` 启动超时逻辑同 `3`，用 `--timeout` 触发。
 
 实现约束：
 
