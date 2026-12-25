@@ -32,6 +32,7 @@ const DEFAULTS = Object.freeze({
   timeoutMs: 5000,
   redact: false,
   ensureEnabled: true,
+  autoExit: true,
   ensureTimeoutMs: 4000,
   ensureCooldownMs: 60000,
   bridgeRepo: '',
@@ -71,6 +72,7 @@ export function normalizeConfig(raw) {
     timeoutMs: clampInt(input.timeoutMs, 50, 30000, DEFAULTS.timeoutMs),
     redact: input.redact === true,
     ensureEnabled: input.ensureEnabled !== false,
+    autoExit: input.autoExit !== false,
     ensureTimeoutMs: clampInt(input.ensureTimeoutMs, 200, 30000, DEFAULTS.ensureTimeoutMs),
     ensureCooldownMs: clampInt(input.ensureCooldownMs, 0, 600000, DEFAULTS.ensureCooldownMs),
     bridgeRepo: typeof input.bridgeRepo === 'string' ? input.bridgeRepo.trim() : '',
@@ -104,10 +106,16 @@ export function ensureBridge(cfg, { spawn = spawnSync, env = process.env, force 
     return { ok: false, reason: 'python_missing', target }
   }
   try {
-    const result = spawn(target.python, ['-m', 'function_bridge.client', 'ensure'], {
+    const argv = ['-m', 'function_bridge.client', 'ensure',
+      '--timeout', String(Math.max(0.2, cfg.ensureTimeoutMs / 1000 - 0.2))]
+    if (cfg.autoExit) argv.push('--exit-when-no-agents')
+    const token = resolveToken(cfg, env)
+    const ensureEnv = { ...env, FUNCTION_BRIDGE_ROOT: target.root }
+    if (token) ensureEnv.FUNCTION_BRIDGE_TOKEN = token
+    const result = spawn(target.python, argv, {
       cwd: target.repo,
-      env: { ...env, FUNCTION_BRIDGE_ROOT: target.root },
-      timeout: cfg.ensureTimeoutMs,
+      env: ensureEnv,
+      timeout: cfg.ensureTimeoutMs + 500,
       encoding: 'utf8',
       windowsHide: true,
     })

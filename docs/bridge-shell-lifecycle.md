@@ -80,8 +80,10 @@
 
 已实现（P2，`dsh-bridge-recall`）：
 
-- 新配置项：`ensureEnabled`（默认 true）、`ensureTimeoutMs`（4000）、`ensureCooldownMs`（60000）、`bridgeRepo`/`bridgeRoot`/`pythonPath`（缺省读 `FUNCTION_BRIDGE_REPO`/`FUNCTION_BRIDGE_ROOT`/`FUNCTION_BRIDGE_PYTHON`）。
+- 新配置项：`ensureEnabled`（默认 true）、`autoExit`（默认 true）、`ensureTimeoutMs`（4000）、`ensureCooldownMs`（60000）、`bridgeRepo`/`bridgeRoot`/`pythonPath`（缺省读 `FUNCTION_BRIDGE_REPO`/`FUNCTION_BRIDGE_ROOT`/`FUNCTION_BRIDGE_PYTHON`）。
 - 每次 `execute` 前调用 `ensureBridge()`（同一进程内受 cooldown 约束，实际等价于“首次调用前 ensure”），执行 `<venv python> -m function_bridge.client ensure`，`windowsHide=true`、超时即放弃。
+- `autoExit=true` 时 ensure 透传 `--exit-when-no-agents`（显式 `autoExit:false` 可关闭）；ensure 还接受 `--no-agent-grace`、`--auto-exit-min-uptime`、`--idle-exit-after` 并逐项转发给 server。插件只对 DSH 桌面 profile 生效，故 no-agent 判定能看到 `DeepSeek Harness.exe`；从 TUI 手动 ensure 时默认不开启 no-agent 自退（node.exe 进程名无法被现有 hints 识别），需要时显式加 flag。
+- ensure 子进程透传已解析的 `FUNCTION_BRIDGE_TOKEN`；client 的 `--timeout` 取 `ensureTimeoutMs/1000 - 0.2`，spawnSync 等待 `ensureTimeoutMs + 500`，两者不再互相截断。
 - 召回因 `network`/`http_error` 失败时，强制再 ensure 一次并重试一次；成功则追加「已自动启动 Function bridge 并重试」，失败则提示检查仓库与 venv。
 - 工具总超时调整为 `timeoutMs + ensureTimeoutMs + 1000`，避免 ensure 挤占召回预算。
 - 行为约束：ensure 失败不影响工具返回格式，也不会重试轰炸（cooldown + 单次 force）。
@@ -93,6 +95,8 @@
 | `ensure` | `/health` → 必要时 `Start-Process` → 就绪轮询（250ms，≤5s）；返回 `ready/conflict/no-token/timeout` | 0 / 3 / 2 / 4 |
 | `status` | 读 `/health` + `/v2/database/status`，输出运行状态、linger 标记、上次退出原因 | 0 |
 | `stop` | `POST /v2/shutdown`（full token）+ 等待 ≤8s | 0 / 5 |
+
+P0-2 修复（并发安全）：`ensure` 在 `check → spawn → 写 pid lock → 等 ready` 全程持有 `<root>/ensure.lock` 跨进程文件锁（Windows `msvcrt.locking` / POSIX `flock`），同一时刻只有一个 ensure 能启动；其余 ensure 等锁后直接看到 `/health` ready 并复用同一 pid。wait 超时但子进程仍存活时保留 `bridge.pid`（不再清锁造成第二批实例）。`/health` 增加 `pid`；`service-status` 只认 `service=function-bridge` 的 health，非桥服务/非 JSON 响应分别返回未运行/冲突，不再抛异常。
 
 已实现的调用方式（P0-1）：
 

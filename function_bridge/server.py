@@ -1144,6 +1144,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/health":
             payload: dict[str, Any] = {
                 "ok": True, "service": "function-bridge", "at": utc_now(),
+                "pid": os.getpid(),
                 "submitDriver": {"endpoints": len(self.bridge.submit_driver.endpoints())},
             }
             if self.bridge.db is not None:

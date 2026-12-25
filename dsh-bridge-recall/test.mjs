@@ -136,8 +136,22 @@ assert.equal(createToolDefinition(cfg).name, 'bridge_recall')
   }
   const okEnsure = ensureBridge(ensureCfg, { spawn: fakeSpawn, env: {}, force: true })
   assert.equal(okEnsure.ok, true)
-  assert.deepEqual(calls[0].argv, ['-m', 'function_bridge.client', 'ensure'])
+  assert.deepEqual(calls[0].argv.slice(0, 4), ['-m', 'function_bridge.client', 'ensure', '--timeout'])
+  assert.equal(Number(calls[0].argv[4]), 0.3)
+  assert.ok(calls[0].argv.includes('--exit-when-no-agents'))
+  assert.equal(calls[0].opts.env.FUNCTION_BRIDGE_TOKEN, 'test-token')
   assert.equal(calls[0].opts.windowsHide, true)
+
+  // autoExit=false must not enable the server auto-exit flag.
+  resetEnsureState()
+  const calls2 = []
+  const fakeSpawn2 = (python, argv, opts) => {
+    calls2.push({ python, argv, opts })
+    return { status: 0, stdout: '{"result":"ready","started":true}' }
+  }
+  ensureBridge(normalizeConfig({ token: 'test-token', autoExit: false, ensureCooldownMs: 0 }),
+    { spawn: fakeSpawn2, env: {}, force: true })
+  assert.equal(calls2[0].argv.includes('--exit-when-no-agents'), false)
 
   // Tool: first call ensures, network failure forces a second ensure and retries.
   let ensureCount = 0

@@ -6,6 +6,7 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from function_bridge import client
 
@@ -59,6 +60,25 @@ class SplitBaseTests(unittest.TestCase):
         self.assertEqual(client.split_base("http://127.0.0.1:8765"), ("127.0.0.1", 8765))
         self.assertEqual(client.split_base("http://localhost"), ("localhost", 8765))
 
+
+class ProbeHealthTests(unittest.TestCase):
+    def test_non_json_response_is_treated_as_unreachable(self) -> None:
+        with patch("function_bridge.client.urllib.request.urlopen",
+                   side_effect=ValueError("not json")):
+            self.assertIsNone(client.probe_health("http://127.0.0.1:1"))
+
+    def test_bridge_health_requires_service_marker(self) -> None:
+        self.assertTrue(client.is_bridge_health({"service": "function-bridge"}))
+        self.assertFalse(client.is_bridge_health({"ok": True}))
+        self.assertFalse(client.is_bridge_health(None))
+
+    def test_resolve_root_defaults_to_server_default(self) -> None:
+        import argparse, os
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FUNCTION_BRIDGE_ROOT", None)
+            args = argparse.Namespace(root=None)
+            self.assertEqual(client.resolve_root(args), Path.home() / ".function-bridge")
+            self.assertEqual(client.resolve_root(argparse.Namespace(root="/tmp/x")), Path("/tmp/x"))
 
 if __name__ == "__main__":
     unittest.main()
