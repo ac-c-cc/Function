@@ -40,8 +40,6 @@ localhost HTTP（主通道）
 
 这不是完整 dsh-tui 插件，也不会直接修改 Orca 安装目录。
 
-> **命名区分**：本仓库的 **Function bridge**（HTTP 127.0.0.1:8765，跨 agent 会话归档/命令交换）与 **dsh-model 插件的模型代理 bridge**（127.0.0.1:18317，`dsh-model.js bridge run`）是两个无关的组件，只是重名。dsh-model 的 bridge 不读写本仓库的 database。
-
 ## 启动
 
 ```bash
