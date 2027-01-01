@@ -61,7 +61,7 @@ assert.equal(called, false)
 
 // Formatting and status messages.
 const formatted = formatCandidates(ok.candidates, cfg)
-assert.match(formatted, /^\- \[trae\] 查询进程退出相关说明 \(s1\): 有界退出/)
+assert.match(formatted, /^\- \[trae\] 查询进程退出相关说明 \(s1\)\n  - snippet\/no-eventSeq: 有界退出/)
 assert.equal(formatCandidates([{ agent: 'dsh', sessionId: 's2', title: 'empty', snippets: [] }], cfg), '')
 const capped = formatCandidates([{ agent: 'trae', sessionId: 's1', title: 't', snippets: [{ text: 'x'.repeat(5000) }] }], normalizeConfig({ maxChars: 300, maxSnippetChars: 100 }))
 assert.ok(capped.length <= 300)
@@ -69,6 +69,42 @@ assert.match(formatToolResult(ok, cfg), /仅供背景参考/)
 assert.equal(formatToolResult({ ok: true, candidates: [] }, cfg), '未找到相关的历史会话片段。')
 assert.match(formatToolResult(missing, cfg), /未配置 token/)
 assert.match(formatToolResult(netFail, cfg), /不可用或返回错误/)
+assert.match(formatToolResult(netFail, cfg), /network/)
+assert.match(formatToolResult({ ok: false, reason: 'http_401', candidates: [] }, cfg), /HTTP 401/)
+
+// E5: candidate output carries provenance, time, confidence and truncation notes.
+const rich = formatCandidates([{ agent: 'trae', sessionId: 's1', title: null, fidelity: 'summary', updatedAt: '2027-01-01T00:00:00Z', confidence: 'high', rankScore: 0.0312,
+  snippets: [{ eventSeq: 'm1', role: 'assistant', text: '完整的一句话。' }] }], normalizeConfig({ maxChars: 1600, maxSnippetChars: 240 }))
+assert.match(rich, /\(无标题\)/)
+assert.match(rich, /fidelity=summary/)
+assert.match(rich, /updated=2027-01-01T00:00:00Z/)
+assert.match(rich, /confidence=high/)
+assert.match(rich, /eventSeq=m1 role=assistant: 完整的一句话/)
+const warned = formatToolResult({ ok: true, candidates: [], warnings: ['low_confidence'], searchDegraded: true, databaseStale: true, staleHint: 'old', redacted: true,
+  coverage: { records: 100, searchableSessions: 85, unreadable: 14 } }, cfg)
+assert.match(warned, /低置信/)
+assert.match(warned, /搜索索引已降级/)
+assert.match(warned, /历史库已过期/)
+assert.match(warned, /已脱敏/)
+assert.match(warned, /85\/100 可检索/)
+
+// B3/E6: defaults include DSH and redact by default.
+const defaults = normalizeConfig({})
+assert.deepEqual(defaults.agents, ['dsh', 'workbuddy', 'trae'])
+assert.equal(defaults.redact, true)
+assert.equal(defaults.timeoutMs, 8000)
+assert.deepEqual(normalizeConfig({ redact: false }).redact, false)
+
+// Self-recall: request carries the current DSH session exclusion.
+{
+  const exCalls = []
+  const exFetch = async (url, init) => {
+    exCalls.push(JSON.parse(init.body))
+    return { ok: true, json: async () => ({ candidates: [] }) }
+  }
+  await requestRecall(cfg, 'q', { fetchImpl: exFetch, excludeSession: { agent: 'dsh', sessionId: 'session-abc' } })
+  assert.deepEqual(exCalls[0].excludeSession, { agent: 'dsh', sessionId: 'session-abc' })
+}
 
 // apply(): registers the on-demand tool and does not install an automatic pre-step hook.
 let registered
@@ -92,6 +128,11 @@ try {
   assert.match(text, /查询进程退出相关说明/)
   assert.match(text, /仅供背景参考/)
   assert.equal(lastRequest.body.text, '跨 agent 自动召回退出收尾方案')
+  assert.equal(lastRequest.body.excludeSession, undefined)
+
+  // The real exec context exposes the current Agent id: exclude self for DSH.
+  await registered.execute({ query: '带会话排除的问题' }, { signal: new AbortController().signal, agent: { id: 'session-current-123' } })
+  assert.deepEqual(lastRequest.body.excludeSession, { agent: 'dsh', sessionId: 'session-current-123' })
 
   const override = await registered.execute({ query: '另一个问题', agents: ['dsh'], limit: 5, maxSnippetChars: 120, redact: true }, { signal: new AbortController().signal })
   assert.match(override, /仅供背景参考/)

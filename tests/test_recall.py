@@ -13,8 +13,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from function_bridge.local_db import LocalDatabase  # noqa: E402
-from function_bridge.recall import build_recall_query, clean_recall_text, recall  # noqa: E402
-from function_bridge.server import Bridge, Handler  # noqa: E402
+from function_bridge.recall import (  # noqa: E402
+    _relevance_confidence, build_recall_query, clean_recall_text, recall,
+)
+from function_bridge.server import Bridge, Handler, _recall_worker_db  # noqa: E402
+from function_bridge.retrieval import rank_documents, tokenize_query  # noqa: E402
 from function_bridge.session_index import SessionIndex  # noqa: E402
 
 CURRENT = "11111111-1111-1111-1111-111111111111"
@@ -96,6 +99,120 @@ class RecallQueryTests(unittest.TestCase):
         self.assertNotIn("旧的方案", cleaned)
         self.assertIn("当前任务正文", cleaned)
 
+    def test_build_query_ignores_runtime_and_time_context_sources(self):
+        events = [
+            {"role": "user", "type": "user/message", "sourceKind": "user",
+             "text": "请分析 bridge 召回 ensure 并发启动重复实例的问题"},
+            {"role": "assistant", "text": "上次结论是 pid 锁需要覆盖启动全过程。"},
+            {"role": "user", "type": "user/message", "sourceKind": "runtime-context",
+             "text": "Current runtime context. This snapshot supersedes earlier runtime-context snapshots. " * 4},
+            {"role": "user", "type": "user/message", "sourceKind": "time-context",
+             "text": "Time sampled while preparing turn 4, step 2: 2027-01-01T10:00:00+08:00"},
+            {"role": "user", "type": "user/message", "sourceKind": "compact-checkpoint",
+             "text": "This is an automatically generated checkpoint condensing an earlier span."},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=1200)
+        self.assertNotIn("Current runtime context", built["query"])
+        self.assertNotIn("Time sampled", built["query"])
+        self.assertNotIn("automatically generated", built["query"])
+        self.assertIn("bridge 召回 ensure", built["query"])
+
+    def test_clean_drops_legacy_runtime_prefix_and_wrapper_tags(self):
+        raw = ("Current runtime context. old snapshot\n"
+               "Time sampled while preparing turn 2\n"
+               "<user_query># 跨 agent 历史召回能力 请继续</user_query>")
+        cleaned = clean_recall_text(raw)
+        self.assertEqual(cleaned, "# 跨 agent 历史召回能力 请继续")
+        self.assertNotIn("<user_query>", cleaned)
+
+    def test_build_query_does_not_use_path_only_latest_user(self):
+        events = [
+            {"role": "user", "text": "对比 bridge 召回和 session-tail 的过滤差异"},
+            {"role": "assistant", "text": "上次比较了 source.kind、路径过滤和 tail 回退。"},
+            {"role": "user", "text": "e:\\orca\\新建文件夹\\c\\a\\README.md"},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=1200)
+        self.assertGreater(built["eventsUsed"], 1)
+        self.assertIn("source.kind", built["query"])
+        self.assertNotEqual(built["query"].strip(), events[2]["text"])
+
+    def test_short_final_user_query_is_not_marked_truncated_by_unused_tail(self):
+        # R6: an earlier long assistant message is clipped to build the tail,
+        # but the substantive latest user question is returned alone. Only
+        # that message's own clipping may set the truncation flag/warning.
+        final = "请检查 bridge 数据库断线排查与恢复步骤"
+        events = [
+            {"role": "assistant", "text": "很长的旧分析。" * 600},
+            {"role": "user", "text": final},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=1200)
+        self.assertEqual(built["eventsUsed"], 1)
+        self.assertEqual(built["query"], final)
+        self.assertFalse(built["truncated"])
+
+    def test_long_final_user_query_is_still_marked_truncated(self):
+        events = [
+            {"role": "assistant", "text": "短回答"},
+            {"role": "user", "text": "bridge 召回 " * 200},
+        ]
+        built = build_recall_query(events, max_events=8, max_chars=120)
+        self.assertEqual(built["eventsUsed"], 1)
+        self.assertTrue(built["truncated"])
+        self.assertLessEqual(len(built["query"]), 120)
+
+    def test_summary_events_build_a_query(self):
+        events = [{"type": "summary", "role": None, "id": "s1",
+                   "intent": "解释 WindowsApps 权限损坏提示",
+                   "outcome": "权限配置正常，无需处理",
+                   "actions": ["检查 ACL"], "learnings": ["这是编辑器保护行为"]}]
+        built = build_recall_query(events, max_events=8, max_chars=1200)
+        self.assertEqual(built["eventsUsed"], 1)
+        self.assertIn("WindowsApps", built["query"])
+        self.assertIn("权限配置正常", built["query"])
+
+    def test_common_cohesive_tokens_are_informative_at_35_percent(self):
+        # 30/100 docs contain all three common tokens; with the old 25% DF
+        # ceiling they were all non-informative and the topical query returned
+        # zero. 35% keeps the cohesive triple usable.
+        docs = [
+            {"key": i, "body": ("bridge recall plugin " if i < 30 else "unrelated filler text"),
+             "title": "", "workspace": "", "updatedAt": ""}
+            for i in range(100)
+        ]
+        ranked = rank_documents("bridge recall plugin", docs)
+        self.assertTrue(ranked)
+        self.assertEqual(len(ranked[0]["matchedTokens"]), 3)
+        self.assertEqual(len(ranked[0]["informativeMatchedTokens"]), 3)
+
+    def test_cohesive_common_query_stays_usable_after_corpus_growth(self):
+        # R7: all three tokens are in every one of 40/100 docs, so the absolute
+        # 35% DF ceiling marks none informative. The cohesive fallback keeps the
+        # query usable at medium rather than suppressing it again.
+        docs = [
+            {"key": i,
+             "body": ("bridge recall plugin " if i < 40 else "unrelated filler text"),
+             "title": "", "workspace": "", "updatedAt": ""}
+            for i in range(100)
+        ]
+        ranked = rank_documents("bridge recall plugin", docs)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0]["matchedTokens"], ["bridge", "recall", "plugin"])
+        self.assertEqual(ranked[0]["informativeMatchedTokens"], [])
+        self.assertEqual(_relevance_confidence(
+            ranked[0]["matchedTokens"], ranked[0]["informativeMatchedTokens"],
+            ranked[0]["queryTokenCount"]), "medium")
+
+    def test_relevance_confidence_rejects_generic_or_thin_evidence(self):
+        # "依据" is a generic wrapper token, so the low-signal query reduces to
+        # the single common word "memory" and stays suppressed (not medium).
+        self.assertEqual(tokenize_query("memory 依据"), ["memory"])
+        self.assertEqual(_relevance_confidence(["memory"], [], 1), "low")
+        self.assertEqual(_relevance_confidence([], [], 0), "none")
+        self.assertEqual(_relevance_confidence(["bridge"], ["召回"], 3), "low")
+        self.assertEqual(_relevance_confidence(
+            ["bridge", "snippet", "召回", "锚点"],
+            ["snippet", "召回", "锚点"], 4), "high")
+
 
 class RecallSnippetTests(unittest.TestCase):
     def test_snippets_anchor_on_the_matched_user_assistant_event(self):
@@ -123,6 +240,73 @@ class RecallSnippetTests(unittest.TestCase):
             self.assertNotIn("系统提示词", top["snippets"][0]["text"])
             for snippet in top["snippets"]:
                 self.assertIn(snippet["role"], {"user", "assistant", None})
+
+    def test_summary_candidate_gets_summary_locator_and_role(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            index = SessionIndex(tmp / "root", tmp)
+            db = LocalDatabase(tmp / "database", index)
+            db.ensure_layout()
+            sid = "a" * 24
+            cache = db.session_path("trae", sid)
+            cache.write_text(json.dumps({
+                "agent": "trae", "canonicalSessionId": sid, "fidelity": "turn-summary",
+                "cachedAt": "2027-01-01T00:00:00Z", "events": [
+                    {"agent": "trae", "id": "summary-1", "role": None, "type": "summary",
+                     "intent": "解释 WindowsApps 权限损坏提示",
+                     "outcome": "权限 ACL 配置正常，无需处理",
+                     "actions": ["检查权限记录"], "learnings": ["编辑器保护行为"]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            result = recall(db, "WindowsApps 权限 ACL", agents=["trae"], limit=5,
+                            redact=True)
+            self.assertTrue(result["candidates"])
+            top = result["candidates"][0]
+            self.assertEqual(top["snippets"][0]["eventSeq"], "summary-1")
+            self.assertEqual(top["snippets"][0]["role"], "summary")
+            self.assertIn("WindowsApps", top["snippets"][0]["text"])
+            self.assertIn("updatedAt", top)
+            self.assertIn("confidence", top)
+
+
+class RecallWorkerCacheTests(unittest.TestCase):
+    def test_worker_db_cache_is_reused_and_refreshed_when_meta_changes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            index = SessionIndex(tmp / "root", tmp)
+            db = LocalDatabase(tmp / "database", index)
+            db.ensure_layout()
+            meta = db.meta_path("workbuddy")
+            meta.write_text(json.dumps({"records": []}), encoding="utf-8")
+            first = _recall_worker_db(str(db.root), str(tmp / "root"), str(tmp))
+            second = _recall_worker_db(str(db.root), str(tmp / "root"), str(tmp))
+            self.assertIs(first, second)
+            # Any metadata change (even same mtime resolution) changes the
+            # size stamp and forces a fresh cached DB/index.
+            meta.write_text(json.dumps({"records": []}) + "\n", encoding="utf-8")
+            third = _recall_worker_db(str(db.root), str(tmp / "root"), str(tmp))
+            self.assertIsNot(first, third)
+
+    def test_preloaded_body_cache_refreshes_when_cache_file_changes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            index = SessionIndex(tmp / "root", tmp)
+            db = LocalDatabase(tmp / "database", index)
+            db.ensure_layout()
+            path = db.session_path("workbuddy", CURRENT)
+            def write(text):
+                path.write_text(json.dumps({
+                    "agent": "workbuddy", "canonicalSessionId": CURRENT,
+                    "fidelity": "full", "cachedAt": "2027-01-01T00:00:00Z",
+                    "events": [{"role": "assistant", "text": text}],
+                }, ensure_ascii=False), encoding="utf-8")
+            write("bridge 旧内容")
+            self.assertEqual(db.preload_search_bodies(["workbuddy"]), 1)
+            first = db.search_bodies("bridge", agents=["workbuddy"], limit=5)
+            self.assertIn("旧内容", first["results"][0]["snippets"][0])
+            write("bridge 新内容已更新")
+            second = db.search_bodies("bridge", agents=["workbuddy"], limit=5)
+            self.assertIn("新内容", second["results"][0]["snippets"][0])
 
 
 class RecallEndpointTests(unittest.TestCase):
@@ -240,6 +424,137 @@ class RecallEndpointTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(payload["returned"], 0)
         self.assertIn("empty_query", payload["warnings"])
+
+    def test_empty_text_is_200_empty_query(self):
+        code, payload = self._call("/v2/recall", {"text": ""})
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["querySource"], "text")
+        self.assertEqual(payload["queryLength"], 0)
+        self.assertIn("empty_query", payload["warnings"])
+        self.assertIsInstance(payload["coverage"]["searchableSessions"], int)
+        self.assertEqual(payload["suppressedCandidates"], [])
+
+    def test_text_query_is_truncated_and_marks_warning(self):
+        code, payload = self._call("/v2/recall", {
+            "text": "WindowsApps 权限 ACL 损坏 " * 400, "maxQueryChars": 100,
+        })
+        self.assertEqual(code, 200)
+        self.assertLessEqual(payload["queryLength"], 100)
+        self.assertGreaterEqual(payload["queryLength"], 95)
+        self.assertIn("query_truncated", payload["warnings"])
+        self.assertIn("coverage", payload)
+        self.assertGreaterEqual(payload["coverage"]["records"], 1)
+
+    def test_short_session_tail_user_does_not_get_query_truncated_warning(self):
+        final = "请检查 bridge 数据库断线排查与恢复步骤"
+        extra = "44444444-4444-4444-4444-444444444444"
+        path = self.home / ".workbuddy/projects/proj" / f"{extra}.jsonl"
+        rows = [
+            {"type": "message", "sessionId": extra, "cwd": "E:\\p",
+             "timestamp": 1700000000000, "role": "assistant",
+             "content": [{"type": "input_text", "text": "旧的详细分析。" * 800}]},
+            {"type": "message", "sessionId": extra, "cwd": "E:\\p",
+             "timestamp": 1700000000001, "role": "user",
+             "content": [{"type": "input_text", "text": final}]},
+        ]
+        path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+                        + "\n", encoding="utf-8")
+        self.db.ingest(reason="manual")
+        code, payload = self._call("/v2/recall", {
+            "agent": "workbuddy", "sessionId": extra,
+            "maxQueryChars": 120, "limit": 3,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["querySource"], "session-tail")
+        self.assertEqual(payload["eventsUsed"], 1)
+        self.assertEqual(payload["queryLength"], len(final))
+        self.assertNotIn("query_truncated", payload["warnings"])
+
+    def test_short_final_user_message_does_not_get_query_truncated_warning(self):
+        final = "请检查 bridge 召回在数据库断线时的恢复步骤"
+        code, payload = self._call("/v2/recall", {
+            "messages": [
+                {"role": "assistant", "text": "旧的详细分析。" * 800},
+                {"role": "user", "text": final},
+            ],
+            "maxQueryChars": 120,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["querySource"], "messages")
+        self.assertEqual(payload["eventsUsed"], 1)
+        self.assertEqual(payload["queryLength"], len(final))
+        self.assertNotIn("query_truncated", payload["warnings"])
+
+    def test_text_truncation_does_not_split_a_latin_token(self):
+        code, payload = self._call("/v2/recall", {
+            "text": "bridge recall plugin " * 400, "maxQueryChars": 100,
+        })
+        self.assertEqual(code, 200)
+        self.assertLessEqual(payload["queryLength"], 100)
+        self.assertGreaterEqual(payload["queryLength"], 50)
+        self.assertIn("query_truncated", payload["warnings"])
+        self.assertLessEqual(set(payload["queryTokens"]), {"bridge", "recall", "plugin"})
+        self.assertNotIn("pl", payload["queryTokens"])
+        self.assertNotIn("br", payload["queryTokens"])
+
+    def test_text_excludes_current_session_when_requested(self):
+        code, payload = self._call("/v2/recall", {"text": "退出收尾方案", "limit": 5})
+        self.assertEqual(code, 200)
+        self.assertIn(CURRENT, [c["sessionId"] for c in payload["candidates"]])
+        code, payload = self._call("/v2/recall", {
+            "text": "退出收尾方案", "limit": 5,
+            "excludeSession": {"agent": "workbuddy", "sessionId": CURRENT},
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["excludeSession"], ["workbuddy", CURRENT])
+        ids = [c["sessionId"] for c in payload["candidates"]]
+        self.assertNotIn(CURRENT, ids)
+        self.assertIn(TARGET, ids)
+        self.assertIn("updatedAt", payload["candidates"][0])
+
+    def test_low_signal_queries_return_no_candidates(self):
+        code, payload = self._call("/v2/recall", {"text": "好的"})
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["returned"], 0)
+        self.assertIn("low_signal_query", payload["warnings"])
+        code, payload = self._call("/v2/recall", {"text": "继续"})
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["returned"], 0)
+        self.assertIn("low_signal_query", payload["warnings"])
+
+    def test_default_recall_is_redacted(self):
+        code, payload = self._call("/v2/recall", {"text": "密码记录"})
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["redacted"])
+        self.assertTrue(payload["candidates"])
+        self.assertNotIn("hunter2-secret", json.dumps(payload, ensure_ascii=False))
+
+    def test_session_id_alias_and_granular_errors(self):
+        code, payload = self._call("/v2/sessions?limit=10")
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["sessions"])
+        for row in payload["sessions"]:
+            self.assertEqual(row.get("sessionId"), row.get("canonicalSessionId"))
+        code, payload = self._call("/v2/recall", {"agent": "workbuddy", "sessionId": "a" * 24})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"], "invalid_sessionId")
+        self.assertEqual(payload["reason"], "wrong_agent")
+        self.assertEqual(payload.get("actualAgent"), "trae")
+        code, payload = self._call("/v2/recall", {"agent": "workbuddy", "sessionId": "nope"})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["reason"], "malformed")
+        code, payload = self._call("/v2/recall", {
+            "agent": "workbuddy", "sessionId": "33333333-3333-3333-3333-333333333333",
+        })
+        self.assertEqual(code, 404)
+        self.assertEqual(payload["error"], "session_not_found")
+
+    def test_exclude_session_validates_format(self):
+        code, payload = self._call("/v2/recall", {
+            "text": "退出收尾", "excludeSessionId": "nope", "excludeAgent": "workbuddy",
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(payload["error"], "invalid_excludeSession")
 
 
 if __name__ == "__main__":

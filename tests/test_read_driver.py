@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from function_bridge.read_driver import (  # noqa: E402
-    ReadError, read_session_log,
+    ReadError, compact_event, read_session_log,
 )
 from function_bridge.server import Bridge  # noqa: E402
 
@@ -88,6 +88,15 @@ class ReadDriverTests(unittest.TestCase):
         self.assertEqual([r["seq"] for r in second["events"]], [5])
         self.assertFalse(second["hasMore"])
 
+    def test_tail_option_matches_explicit_offset(self) -> None:
+        tail = read_session_log(self.dsh_home, SID, limit=2, tail=True)
+        explicit = read_session_log(self.dsh_home, SID, limit=2, offset=1)
+        self.assertEqual([r["text"] for r in tail["events"]], ["world", "again"])
+        self.assertEqual(tail["events"], explicit["events"])
+        self.assertEqual(tail["offset"], 1)
+        self.assertFalse(tail["hasMore"])
+        self.assertIsNone(tail["truncatedBy"])
+
     def test_max_bytes_truncation(self) -> None:
         result = read_session_log(self.dsh_home, SID, max_bytes=120)
         self.assertEqual(result["truncatedBy"], "maxBytes")
@@ -158,6 +167,12 @@ class ReadDriverTests(unittest.TestCase):
         self.assertTrue(tail["frameIndex"]["cached"])
         self.assertLess(tail["frameIndex"]["decompressed"], 40)
         self.assertLessEqual(tail["frameIndex"]["decompressed"], 3)
+        tail_snapshot = read_session_log(self.dsh_home, SID, limit=2, tail=True,
+                                         cache_dir=cache_dir)
+        self.assertEqual([row["text"] for row in tail_snapshot["events"]],
+                         ["secret-38", "secret-39"])
+        self.assertEqual(tail_snapshot["offset"], 38)
+        self.assertFalse(tail_snapshot["hasMore"])
         summary_again = read_session_log(self.dsh_home, SID, scope="summary",
                                          cache_dir=cache_dir)
         self.assertTrue(summary_again["frameIndex"]["cached"])
@@ -218,6 +233,19 @@ class ReadDriverTests(unittest.TestCase):
         audit = (self.root / "bridge" / "audit.jsonl").read_text(encoding="utf-8")
         self.assertIn('"read"', audit)
         self.assertNotIn("hello", audit)  # event text never goes to the journal
+
+
+class CompactEventSourceKindTests(unittest.TestCase):
+    def test_runtime_context_source_kind_is_preserved(self):
+        row = compact_event({
+            "type": "user/message", "seq": 7, "time": 123,
+            "data": {"role": "user",
+                     "content": [{"type": "text", "text": "Current runtime context..."}],
+                     "source": {"kind": "runtime-context", "form": "snapshot"}},
+        })
+        self.assertEqual(row["sourceKind"], "runtime-context")
+        self.assertEqual(row["role"], "user")
+        self.assertIn("Current runtime context", row["text"])
 
 
 if __name__ == "__main__":

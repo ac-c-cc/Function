@@ -70,6 +70,20 @@ FRAME_CACHE_MAX_ENTRIES = 32
 
 _FRAME_CACHE: dict[str, dict[str, Any]] = {}
 _FRAME_CACHE_LOCK = threading.Lock()
+# One build lock per log path: simultaneous read requests on a growing session
+# must not each decompress the whole file to build the same frame index.
+_FRAME_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_FRAME_BUILD_LOCKS_GUARD = threading.Lock()
+
+
+def _frame_build_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _FRAME_BUILD_LOCKS_GUARD:
+        lock = _FRAME_BUILD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FRAME_BUILD_LOCKS[key] = lock
+        return lock
 
 
 class ReadError(Exception):
@@ -340,6 +354,13 @@ def compact_event(event: dict[str, Any], *, include_reasoning: bool = False) -> 
             for key in ("turn", "step", "role", "id"):
                 if key in message and key not in row:
                     row[key] = message[key]
+        # DSH stores synthetic user-role context (runtime-context, time-context,
+        # skill catalog, compact checkpoints, ...) as user/message events. Keep
+        # the source kind so recall can tell those apart from real user turns
+        # without relying on brittle text prefixes.
+        source = data.get("source")
+        if isinstance(source, dict) and isinstance(source.get("kind"), str):
+            row["sourceKind"] = source["kind"]
     text = extract_text(event, include_reasoning=include_reasoning)
     if text is not None:
         row["text"] = text
@@ -397,8 +418,14 @@ def read_session_log(
     include_reasoning: bool = False,
     include_trash: bool = False,
     cache_dir: Path | None = None,
+    tail: bool = False,
 ) -> dict[str, Any]:
-    """Read bounded events from one session log. Pure read; raises ReadError."""
+    """Read bounded events from one session log. Pure read; raises ReadError.
+
+    ``tail=True`` selects the last ``limit`` matched events of the snapshot
+    (instead of an explicit offset), so callers that only need the recent
+    conversation tail do not have to issue a summary read first.
+    """
     if scope not in SCOPES:
         raise ReadError("bad_request", f"scope must be one of {sorted(SCOPES)}")
     wanted_types: set[str] | None = None
@@ -408,7 +435,7 @@ def read_session_log(
         wanted_types = set(MESSAGE_TYPES)
 
     cap = _clamp_int(limit, DEFAULT_LIMIT, 1, MAX_LIMIT)
-    start = _clamp_int(offset, 0, 0, 10_000_000)
+    start = 0 if tail else _clamp_int(offset, 0, 0, 10_000_000)
     byte_cap = _clamp_int(max_bytes, DEFAULT_MAX_BYTES, 1, MAX_MAX_BYTES)
 
     found = find_log(dsh_home, session_id, include_trash=include_trash)
@@ -434,9 +461,21 @@ def read_session_log(
         try:
             frame_index, index_cached = _load_frame_index(path, stat, cache_dir)
             if frame_index is None:
-                raw = path.read_bytes()
-                frame_index = _build_frame_index(path, raw, stat)
-                _save_frame_index(path, stat, frame_index, cache_dir)
+                with _frame_build_lock(path):
+                    # Re-stat under the path lock: another thread may have
+                    # built the index while this one was waiting, and the log
+                    # may also have grown during the wait.
+                    try:
+                        current_stat = path.stat()
+                    except OSError:
+                        current_stat = stat
+                    frame_index, index_cached = _load_frame_index(
+                        path, current_stat, cache_dir)
+                    if frame_index is None:
+                        raw = path.read_bytes()
+                        frame_index = _build_frame_index(path, raw, current_stat)
+                        _save_frame_index(path, current_stat, frame_index, cache_dir)
+                    stat = current_stat
         except ReadError:
             raise
         except Exception as error:
@@ -485,6 +524,8 @@ def read_session_log(
                    if wanted_types is None or str(event.get("type", "?")) in wanted_types]
         total_matched = len(matched)
 
+    if tail:
+        start = max(0, total_matched - cap)
     result: dict[str, Any] = {
         "sessionId": session_id,
         "source": "filesystem",

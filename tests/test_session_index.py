@@ -134,6 +134,29 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(by_id[UUID2].fidelity, "metadata")
         self.assertEqual(by_id[UUID2].state, "unreadable")
 
+    def test_dsh_blank_draft_projections_are_skipped(self):
+        proj = self.home / ".dsh/storages/session_projcache/sessions"
+        proj.mkdir(parents=True)
+        blank = {"record": {"identity": {"createdAt": 1700000000000},
+                            "rows": {"title": {"val": None},
+                                     "titleInput": {"val": {"first": None, "count": 0}},
+                                     "sessionListMetadata": {"val": {"blank": True, "lastPromptAt": None}}}}}
+        real = {"record": {"identity": {"createdAt": 1700000000000},
+                           "rows": {"title": {"val": "真实会话"},
+                                    "sessionListMetadata": {"val": {"blank": False, "lastPromptAt": 1700000000000}}}}}
+        for sid, payload in ((UUID, blank), (UUID2, real)):
+            (proj / f"{sid}.json").write_text(json.dumps(payload), encoding="utf-8")
+        # A never-started draft keeps a projection (and maybe an empty log),
+        # but DSH does not consider it a session.
+        d = self.home / f".dsh/sessions/--cc--/{UUID}"
+        d.mkdir(parents=True)
+        (d / "session.v4.jsonl.zstd").write_bytes(b"fake")
+        rows = enumerate_dsh(self.home)
+        self.assertEqual([r.canonical_id for r in rows], [UUID2])
+        self.assertEqual(rows[0].title, "真实会话")
+        self.assertEqual(rows[0].fidelity, "metadata")
+        self.assertEqual(rows[0].state, "unreadable")
+
     def test_dsh_never_decompresses_during_scan(self):
         # A valid-looking projection pointing at a log that is NOT real zstd:
         # enumeration must not try to decompress it.

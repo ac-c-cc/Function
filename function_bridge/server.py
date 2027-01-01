@@ -13,8 +13,10 @@ Security model follows the DeepSeek review:
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import difflib
+import multiprocessing
 import hashlib
 import hmac
 import json
@@ -47,7 +49,7 @@ try:  # package import (`python -m function_bridge.server`)
     from .trae_cloud import sync_trae_cloud
     from .workbuddy_cloud import sync_workbuddy_cloud
     from .redact import redact_events, redact_text
-    from .recall import build_recall_query, clean_recall_text, recall
+    from .recall import build_recall_query, clean_recall_text, clip_query_text, recall
     from .local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
         DEFAULT_STALE_AFTER, rotate_log_if_needed,
@@ -68,7 +70,7 @@ except ImportError:  # direct script execution (`python function_bridge/server.p
     from trae_cloud import sync_trae_cloud
     from workbuddy_cloud import sync_workbuddy_cloud
     from redact import redact_events, redact_text
-    from recall import build_recall_query, clean_recall_text, recall
+    from recall import build_recall_query, clean_recall_text, clip_query_text, recall
     from local_db import (
         DEFAULT_DSH_CACHE_MAX_EVENTS, DEFAULT_LOG_MAX_BYTES,
         DEFAULT_STALE_AFTER, rotate_log_if_needed,
@@ -233,6 +235,153 @@ def _decode_cursor(token: Any) -> dict[str, Any] | None:
             or offset < 0 or order not in {"head", "tail"}):
         return None
     return payload
+
+
+# ---- recall worker pool ----------------------------------------------------
+# /v2/recall is CPU-bound (tokenisation/ranking/snippet scanning) and the HTTP
+# server is threaded; without separate processes concurrent recalls serialise
+# on the GIL. A small spawn pool gives true parallel recall. The pool is
+# created lazily by the first recall and torn down at exit.
+_RECALL_POOL: Any = None
+_RECALL_POOL_LOCK = threading.Lock()
+# Per-worker cache: (database_root, index_root, dsh_home) -> (meta stamp, db).
+# The LocalDatabase/SessionIndex objects are reused across tasks, but the
+# metadata stamp (meta.json/manifest mtime+size) is checked on every task so
+# new/updated sessions rebuild the cached index instead of serving stale
+# titles, timestamps or coverage counts.
+_RECALL_WORKER_DBS: dict[tuple[str, str, str], tuple[tuple[Any, ...], Any]] = {}
+
+
+def _recall_workers() -> int:
+    workers = int(os.environ.get("FUNCTION_BRIDGE_RECALL_WORKERS", "0") or 0)
+    return workers if workers > 0 else min(8, os.cpu_count() or 4)
+
+
+def _recall_meta_stamp(database_root: str) -> tuple[Any, ...]:
+    root = Path(database_root)
+    paths = [root / "manifest.json"]
+    paths.extend(root / agent / "meta.json" for agent in AGENT_IDS)
+    stamp: list[Any] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            stamp.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            stamp.append((str(path), 0, 0))
+    return tuple(stamp)
+
+
+def _recall_worker_db(database_root: str, index_root: str, dsh_home: str) -> Any:
+    key = (database_root, index_root, dsh_home)
+    stamp = _recall_meta_stamp(database_root)
+    cached = _RECALL_WORKER_DBS.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    index = SessionIndex(Path(index_root), Path(dsh_home))
+    db = LocalDatabase(Path(database_root), index)
+    db.load_into_index()
+    _RECALL_WORKER_DBS[key] = (stamp, db)
+    if len(_RECALL_WORKER_DBS) > 4:
+        _RECALL_WORKER_DBS.pop(next(iter(_RECALL_WORKER_DBS)))
+    return db
+
+
+def _recall_worker_init(database_root: str, index_root: str, dsh_home: str) -> None:
+    """Create the cached DB/index and load session bodies once per worker."""
+    try:
+        db = _recall_worker_db(database_root, index_root, dsh_home)
+        db.preload_search_bodies()
+    except Exception:
+        # Never let warm-cache failure kill a worker; _recall_worker will
+        # lazily create the DB on its first task instead.
+        pass
+
+
+def _recall_worker(database_root: str, index_root: str, dsh_home: str,
+                   query_text: str, agents: list[str], exclude: list[str] | None,
+                   limit: int, max_snippet_chars: int, redact: bool,
+                   query_source: str, events_used: int,
+                   warnings: list[str]) -> dict[str, Any]:
+    db = _recall_worker_db(database_root, index_root, dsh_home)
+    if not getattr(db, "_search_doc_cache", None):
+        try:
+            db.preload_search_bodies()
+        except Exception:
+            pass
+    return recall(
+        db, query_text, agents=agents,
+        exclude=tuple(exclude) if exclude else None,
+        limit=limit, max_snippet_chars=max_snippet_chars, redact=redact,
+        query_source=query_source, events_used=events_used,
+        warnings=warnings)
+
+
+def _warm_recall_worker(_index: int) -> int:
+    # Sleeping keeps each warm task queued long enough for the scheduler to
+    # hand one to every freshly spawned worker; the import/startup cost is
+    # what we want to pay before the first real recall arrives.
+    time.sleep(0.05)
+    return os.getpid()
+
+
+def _warm_recall_pool(database_root: str, index_root: str, dsh_home: str) -> None:
+    pool = _get_recall_pool(database_root, index_root, dsh_home)
+    if pool is None:
+        return
+    try:
+        list(pool.map(_warm_recall_worker, range(max(1, _recall_workers()))))
+    except Exception:
+        pass
+
+
+def _start_recall_pool_warmup(database_root: str | None = None,
+                              index_root: str | None = None,
+                              dsh_home: str | None = None) -> None:
+    if os.environ.get("FUNCTION_BRIDGE_NO_RECALL_POOL") == "1":
+        return
+    if not database_root or not index_root or not dsh_home:
+        return
+    threading.Thread(target=_warm_recall_pool, name="recall-pool-warmup",
+                     args=(database_root, index_root, dsh_home),
+                     daemon=True).start()
+
+
+def _close_recall_pool() -> None:
+    global _RECALL_POOL
+    pool = _RECALL_POOL
+    _RECALL_POOL = None
+    if pool is not None:
+        try:
+            pool.terminate()
+            pool.join()
+        except Exception:
+            pass
+
+
+def _get_recall_pool(database_root: str | None = None,
+                     index_root: str | None = None,
+                     dsh_home: str | None = None) -> Any:
+    global _RECALL_POOL
+    if os.environ.get("FUNCTION_BRIDGE_NO_RECALL_POOL") == "1":
+        return None
+    if _RECALL_POOL is not None:
+        return _RECALL_POOL
+    with _RECALL_POOL_LOCK:
+        if _RECALL_POOL is None:
+            try:
+                workers = _recall_workers()
+                ctx = multiprocessing.get_context("spawn")
+                kwargs: dict[str, Any] = {}
+                if database_root and index_root and dsh_home:
+                    kwargs = {
+                        "initializer": _recall_worker_init,
+                        "initargs": (database_root, index_root, dsh_home),
+                    }
+                _RECALL_POOL = ctx.Pool(processes=max(1, workers), **kwargs)
+                atexit.register(_close_recall_pool)
+            except Exception:
+                _RECALL_POOL = None
+        return _RECALL_POOL
 
 
 class Bridge:
@@ -1087,14 +1236,13 @@ class Handler(BaseHTTPRequestHandler):
         """Read-only tail source for recall (never writes cache/meta)."""
         if agent == "dsh":
             try:
-                summary = read_session_log(self.bridge.dsh_home, raw_id, scope="summary")
-                histogram = summary.get("typeHistogram") or {}
-                message_count = sum(int(histogram.get(kind, 0) or 0)
-                                    for kind in ("user/message", "assistant/message"))
-                start = max(0, message_count - 200)
+                # One tail snapshot (single frame-index load/build) instead of
+                # a summary read followed by an offset read: during an active
+                # turn the growing log invalidated the index twice and two
+                # concurrent tail recalls could exceed the plugin timeout.
                 result = read_session_log(
                     self.bridge.dsh_home, raw_id, scope="messages", limit=200,
-                    offset=start, cache_dir=self.bridge.root / "dsh-frame-cache")
+                    tail=True, cache_dir=self.bridge.root / "dsh-frame-cache")
             except ReadError as error:
                 return None, None, {"error": error.code, "message": error.message}
             return result.get("events") or [], canonical_id("dsh", raw_id), None
@@ -1213,8 +1361,14 @@ class Handler(BaseHTTPRequestHandler):
                 if agent not in allowed_set:
                     self._send(403, {"error": "agent_not_allowed", "agent": agent})
                     return
-            rows = [r.to_dict() for r in bridge.index.query(
-                agent=agent, workspace=workspace, query=query, limit=limit)]
+            rows = []
+            for record in bridge.index.query(
+                    agent=agent, workspace=workspace, query=query, limit=limit):
+                row = record.to_dict()
+                # /v2/recall accepts `sessionId`; list results must expose the
+                # same spelling as an alias next to canonicalSessionId.
+                row["sessionId"] = row.get("canonicalSessionId")
+                rows.append(row)
             counts: dict[str, int] = {}
             for row in bridge.index.query(limit=10000):
                 if row.agent in allowed_set:
@@ -1288,7 +1442,7 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 limit = 20
             scope = self._scope() or {}
-            redact = bool(body.get("redact")) or scope.get("level") != "full"
+            redact = (body.get("redact") is not False) or scope.get("level") != "full"
             result = self.bridge.db.search_bodies(query, agents=agents, limit=limit)
             if redact:
                 for hit in result.get("results", []):
@@ -1350,9 +1504,40 @@ class Handler(BaseHTTPRequestHandler):
             events_used = 0
             exclude: tuple[str, str] | None = None
             query_text = ""
+            # Explicit self-exclusion for text/messages callers. session-tail
+            # always derives its own exclude below.
+            raw_exclude = body.get("excludeSession")
+            exclude_agent = str(body.get("excludeAgent") or body.get("agent") or scope_agent or "dsh")
+            exclude_raw_id: str | None = None
+            if isinstance(raw_exclude, dict):
+                raw_sid = raw_exclude.get("sessionId") or raw_exclude.get("canonicalSessionId")
+                if raw_sid:
+                    exclude_raw_id = str(raw_sid)
+                if raw_exclude.get("agent"):
+                    exclude_agent = str(raw_exclude.get("agent"))
+            elif isinstance(raw_exclude, (list, tuple)) and len(raw_exclude) == 2:
+                exclude_agent = str(raw_exclude[0])
+                exclude_raw_id = str(raw_exclude[1])
+            elif isinstance(raw_exclude, str) and raw_exclude:
+                exclude_raw_id = raw_exclude
+            elif body.get("excludeSessionId"):
+                exclude_raw_id = str(body.get("excludeSessionId"))
+            if exclude_raw_id:
+                if exclude_agent not in AGENT_IDS:
+                    self._send(400, {"error": "unknown_agent", "agent": exclude_agent})
+                    return
+                if not id_matches(exclude_agent, exclude_raw_id):
+                    self._send(400, {"error": "invalid_excludeSession",
+                                     "agent": exclude_agent, "sessionId": exclude_raw_id})
+                    return
+                exclude = (exclude_agent, exclude_raw_id)
             raw_text = body.get("text")
             if isinstance(raw_text, str) and raw_text.strip():
-                query_text = clean_recall_text(raw_text)
+                cleaned = clean_recall_text(raw_text)
+                if len(cleaned) > max_query:
+                    warnings.append("query_truncated")
+                    cleaned = clip_query_text(cleaned, max_query)
+                query_text = cleaned
                 query_source = "text"
             elif body.get("messages") is not None:
                 messages = body.get("messages")
@@ -1362,9 +1547,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 built = build_recall_query(messages, max_events=max_events,
                                            max_chars=max_query)
+                if built.get("truncated"):
+                    warnings.append("query_truncated")
                 query_text = built["query"]
                 events_used = built["eventsUsed"]
                 query_source = "messages"
+            elif isinstance(raw_text, str):
+                # Empty/whitespace text is a valid empty-query input
+                # (200 + warnings=['empty_query']), not a malformed request.
+                query_source = "text"
+                query_text = ""
             elif body.get("sessionId"):
                 raw_id = str(body.get("sessionId"))
                 current_agent = str(body.get("agent") or scope_agent or "dsh")
@@ -1375,16 +1567,46 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(403, {"error": "agent_not_allowed", "agent": current_agent})
                     return
                 if not id_matches(current_agent, raw_id):
-                    self._send(400, {"error": "invalid_sessionId", "agent": current_agent})
+                    other_agent = None
+                    idx = getattr(self.bridge, "index", None)
+                    for candidate_agent in AGENT_IDS:
+                        if candidate_agent == current_agent or not id_matches(candidate_agent, raw_id):
+                            continue
+                        try:
+                            found = idx.get(candidate_agent, raw_id) if idx is not None else None
+                        except Exception:
+                            found = None
+                        if found is not None:
+                            other_agent = candidate_agent
+                            break
+                        if other_agent is None:
+                            other_agent = candidate_agent
+                    payload: dict[str, Any] = {
+                        "error": "invalid_sessionId", "agent": current_agent,
+                        "sessionId": raw_id,
+                        "reason": "wrong_agent" if other_agent else "malformed",
+                        "message": (f"sessionId belongs to agent {other_agent}" if other_agent
+                                    else "sessionId does not match this agent's ID format"),
+                    }
+                    if other_agent:
+                        payload["actualAgent"] = other_agent
+                    self._send(400, payload)
                     return
                 events, canonical, error = self._recall_session_events(current_agent, raw_id)
                 if error is not None:
-                    code = 404 if error.get("error") in {"not_found", "no_session_log"} else 400
-                    self._send(code, error)
+                    err = error.get("error")
+                    if err in {"not_found", "no_session_log"}:
+                        self._send(404, {"error": "session_not_found",
+                                         "agent": current_agent, "sessionId": raw_id,
+                                         "message": error.get("message") or "session not found"})
+                    else:
+                        self._send(400, error)
                     return
                 exclude = (current_agent, str(canonical))
                 built = build_recall_query(events or [], max_events=max_events,
                                            max_chars=max_query)
+                if built.get("truncated"):
+                    warnings.append("query_truncated")
                 query_text = built["query"]
                 events_used = built["eventsUsed"]
                 query_source = "session-tail"
@@ -1392,11 +1614,28 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "bad_request",
                                  "message": "recall needs sessionId, messages or text"})
                 return
-            redact = bool(body.get("redact")) or scope.get("level") != "full"
-            result = recall(
-                self.bridge.db, query_text, agents=agents, exclude=exclude,
-                limit=limit, max_snippet_chars=max_snippet, redact=redact,
-                query_source=query_source, events_used=events_used, warnings=warnings)
+            # Recall content is private by default: explicit redact=false is
+            # the only way to disable redaction for a full-scope token.
+            redact = (body.get("redact") is not False) or scope.get("level") != "full"
+            pool = _get_recall_pool(
+                str(self.bridge.db.root), str(self.bridge.root), str(self.bridge.dsh_home))
+            if pool is not None:
+                try:
+                    result = pool.apply(_recall_worker, (
+                        str(self.bridge.db.root), str(self.bridge.root), str(self.bridge.dsh_home),
+                        query_text, [str(a) for a in agents],
+                        [str(x) for x in exclude] if exclude else None,
+                        limit, max_snippet, redact, query_source, events_used, warnings))
+                except Exception:
+                    result = recall(
+                        self.bridge.db, query_text, agents=agents, exclude=exclude,
+                        limit=limit, max_snippet_chars=max_snippet, redact=redact,
+                        query_source=query_source, events_used=events_used, warnings=warnings)
+            else:
+                result = recall(
+                    self.bridge.db, query_text, agents=agents, exclude=exclude,
+                    limit=limit, max_snippet_chars=max_snippet, redact=redact,
+                    query_source=query_source, events_used=events_used, warnings=warnings)
             fresh = self.bridge.db.staleness()
             result["databaseStale"] = bool(fresh.get("stale"))
             result["staleHint"] = fresh.get("staleHint")
@@ -1595,6 +1834,7 @@ def _bounded_exit(db: LocalDatabase | None, watcher: AgentLaunchWatcher | None,
         if db is not None:
             db.note_process_exit(reason, skipped=not ingested)
     finally:
+        _close_recall_pool()
         server.server_close()
 
 
@@ -1746,6 +1986,12 @@ def main() -> int:
               f"grace={args.no_agent_grace}s idle={args.idle_exit_after}s "
               f"min-uptime={args.auto_exit_min_uptime}s")
     print(f"function-bridge listening on http://{args.host}:{args.port}")
+    # Spawn/import the recall workers before the first request needs them; the
+    # HTTP server starts immediately and a request that arrives during warmup
+    # simply queues behind the short warm task.
+    _start_recall_pool_warmup(
+        str(db.root) if db is not None else None,
+        str(args.root), str(args.dsh_home))
 
     def _handle_term(signum: int, frame: Any) -> None:
         raise KeyboardInterrupt

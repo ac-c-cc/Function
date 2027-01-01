@@ -25,12 +25,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .retrieval import (
-    CJK_CHAR_RE, CJK_RUN_RE, CJK_STOP_BIGRAMS, LATIN_RE, LATIN_STOP,
-    tokenize_query,
+    CJK_CHAR_RE, CJK_RUN_RE, CJK_STOP_BIGRAMS, CJK_STOP_CHARS, LATIN_RE,
+    LATIN_STOP, tokenize_query,
 )
 from .session_index import AGENT_IDS
 
-SEARCH_INDEX_VERSION = 1
+SEARCH_INDEX_VERSION = 2
 INDEX_FILENAME = "search.db"
 CANDIDATE_LIMIT = 400
 
@@ -47,6 +47,11 @@ def index_tokens(text: str) -> list[str]:
         if len(word) >= 2 and word not in LATIN_STOP:
             tokens.append(word)
     for run in CJK_RUN_RE.findall(low):
+        # Include single CJK chars too so single-character queries can use the
+        # FTS index instead of falling back to a full JSON scan (D08).
+        for char in run:
+            if char not in CJK_STOP_CHARS:
+                tokens.append(char)
         for index in range(len(run) - 1):
             bigram = run[index:index + 2]
             if bigram not in CJK_STOP_BIGRAMS:
@@ -323,9 +328,6 @@ def search_candidates(database_root: Path, query: str, *,
     tokens = tokenize_query(query)
     if not tokens:
         return {"candidates": [], "meta": {}, "tokens": []}
-    # The index stores bigrams/words only; single-CJK-char queries use JSON scan.
-    if all(len(token) == 1 and CJK_CHAR_RE.match(token) for token in tokens):
-        return None
     try:
         con = _open_read(path)
     except sqlite3.Error:
@@ -374,6 +376,41 @@ def search_candidates(database_root: Path, query: str, *,
         con.close()
 
 
+def token_document_frequency(database_root: Path, tokens: Iterable[str]) -> dict[str, Any] | None:
+    """Global document frequency for query tokens from the FTS index.
+
+    Candidate pools are already query-filtered; measuring how common a token is
+    within that pool makes every matched token look generic. DF must be read
+    from the whole searchable corpus instead (used by recall's confidence gate).
+    """
+    path = index_path(database_root)
+    if not path.is_file():
+        return None
+    try:
+        con = _open_read(path)
+    except sqlite3.Error:
+        return None
+    try:
+        total = int(con.execute("SELECT count(*) FROM docs").fetchone()[0])
+        if total <= 0:
+            return None
+        df: dict[str, int] = {}
+        for token in tokens:
+            if not token:
+                continue
+            quoted = '"' + str(token).replace('"', '""') + '"'
+            try:
+                count = con.execute(
+                    "SELECT count(*) FROM docs WHERE docs MATCH ?", (quoted,)
+                ).fetchone()[0]
+            except sqlite3.Error:
+                count = 0
+            df[str(token)] = int(count)
+        return {"documents": total, "df": df}
+    finally:
+        con.close()
+
+
 def search_index_status(database_root: Path) -> dict[str, Any]:
     path = index_path(database_root)
     if not path.is_file():
@@ -401,4 +438,5 @@ __all__ = [
     "SEARCH_INDEX_VERSION", "INDEX_FILENAME", "CANDIDATE_LIMIT",
     "index_path", "index_tokens", "session_body",
     "sync_search_index", "search_candidates", "search_index_status",
+    "token_document_frequency",
 ]

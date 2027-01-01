@@ -50,7 +50,8 @@ CJK_STOP_BIGRAMS = frozenset({
     "什么", "怎么", "这个", "那个", "可以", "我们", "你们", "他们", "一下",
     "现在", "就是", "不是", "没有", "还是", "因为", "所以", "如果", "然后",
     "但是", "已经", "需要", "进行", "一个", "以及", "或者", "关于", "对于",
-    "通过", "使用", "问题", "方案", "如何", "是否",
+    "通过", "使用", "问题", "方案", "如何", "是否", "依据",
+    "好的", "继续", "谢谢", "嗯嗯", "好呀", "行吧", "是的", "没错",
 })
 
 # High-frequency single CJK characters are excluded from the single-char
@@ -160,7 +161,9 @@ def time_factor(updated_at: Any, now: datetime | None = None) -> float:
 
 
 def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
-                   now: datetime | None = None) -> list[dict[str, Any]]:
+                   now: datetime | None = None,
+                   token_df: dict[str, int] | None = None,
+                   corpus_size: int | None = None) -> list[dict[str, Any]]:
     """Rank documents (``key/body/title/workspace/updatedAt``) for ``query``.
 
     Returns rows sorted by final RRF score. Each row contains ``key``,
@@ -171,6 +174,12 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
     tokens = tokenize_query(query)
     if not tokens:
         return []
+    docs = list(documents)
+    supplied_df = token_df is not None
+    df_counts: dict[str, int] = (
+        {token: int(token_df.get(token, 0)) for token in tokens}
+        if supplied_df else {token: 0 for token in tokens}
+    )
     cjk_chars = query_cjk_chars(query)
     single_chars = [char for char in cjk_chars if char not in CJK_STOP_CHARS]
     token_weights = {
@@ -182,7 +191,7 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
     channel_rows: dict[str, list[tuple[float, Any]]] = {name: [] for name in CHANNEL_WEIGHTS}
     entries: dict[Any, dict[str, Any]] = {}
 
-    for doc in documents:
+    for doc in docs:
         body = doc.get("body") or ""
         if not isinstance(body, str) or not body:
             continue
@@ -194,6 +203,9 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
         meta_hits = {token: _count_token(token, meta_low) for token in tokens}
         total_hits = {token: body_hits[token] + meta_hits[token] for token in tokens}
         matched = [token for token in tokens if total_hits[token] > 0]
+        if not supplied_df:
+            for token in matched:
+                df_counts[token] += 1
         # A channel may rank only documents with at least one actual query
         # token (Latin word or CJK bigram). Character-coverage channels are
         # supporting evidence, never sufficient on their own: otherwise any
@@ -205,7 +217,7 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
         key = doc["key"]
         entry = entries.get(key)
         if entry is None:
-            entry = {"key": key, "doc": doc, "channels": {}}
+            entry = {"key": key, "doc": doc, "channels": {}, "matched": matched}
             entries[key] = entry
 
         if matched and len(matched) == len(tokens):
@@ -242,6 +254,17 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
                 hits = sum(min(total_hits[token], 10) for token in matched)
                 channel_rows["ngram"].append((ratio + min(hits, 20) / 200.0, key))
 
+    # 25% was too aggressive: a legitimate topical query whose words are all
+    # moderately common (e.g. "bridge recall plugin" at DF 26/28/54 out of 85)
+    # found no informative token and was suppressed entirely. 35% restores those
+    # cohesive queries; recall._relevance_confidence additionally keeps a
+    # fully matching multi-token query usable at medium confidence even if all
+    # its terms later grow past this absolute line (R7). "依据" is treated as a
+    # generic wrapper token so "memory 依据" reduces to the single common token
+    # "memory" and is still suppressed rather than opened up by that fallback.
+    corpus_n = max(1, int(corpus_size or len(docs)))
+    informative_limit = max(2, int(corpus_n * 0.35))
+
     for name, rows in channel_rows.items():
         if not rows:
             continue
@@ -268,6 +291,7 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
             ({"channel": name, **info} for name, info in channels.items()),
             key=lambda item: (-item["contribution"], item["channel"]),
         )
+        matched = list(entry.get("matched") or [])
         ranked.append({
             "key": entry["key"],
             "doc": doc,
@@ -276,6 +300,12 @@ def rank_documents(query: str, documents: Iterable[dict[str, Any]], *,
             "ranking": ranking,
             "lengthFactor": round(lf, 4),
             "timeFactor": round(tf, 4),
+            "matchedTokens": matched,
+            "informativeMatchedTokens": [
+                token for token in matched
+                if df_counts.get(token, 0) <= informative_limit
+            ],
+            "queryTokenCount": len(tokens),
         })
     ranked.sort(key=lambda row: (-row["rankScore"], repr(row["key"])))
     return ranked

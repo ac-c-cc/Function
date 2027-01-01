@@ -62,7 +62,7 @@ try:  # package import vs direct execution
     )
     from .search_index import (
         CANDIDATE_LIMIT, search_candidates, search_index_status, session_body,
-        sync_search_index,
+        sync_search_index, token_document_frequency,
     )
 except ImportError:  # pragma: no cover
     from session_index import canonical_id  # noqa: F401
@@ -74,7 +74,7 @@ except ImportError:  # pragma: no cover
     )
     from search_index import (
         CANDIDATE_LIMIT, search_candidates, search_index_status, session_body,
-        sync_search_index,
+        sync_search_index, token_document_frequency,
     )
 
 
@@ -588,6 +588,11 @@ class LocalDatabase:
         self._skips_loaded = False
         self._dirty = True
         self._writer_busy = False
+        # Per-process cache of parsed session caches (body text + metadata)
+        # keyed by path and invalidated by (mtime_ns, size). Recall workers
+        # preload it once so concurrent requests do not each re-read and
+        # re-decode the same ~30 MB of session JSON (D04).
+        self._search_doc_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self.last_activity = 0.0            # epoch of last HTTP request (0 = never)
         self.last_ingest_at = 0.0
         self.ingest_count = 0
@@ -755,6 +760,53 @@ class LocalDatabase:
                     self._save_skips_locked(agent)
                 except OSError:
                     pass
+
+    def _read_search_doc(self, path: Path) -> dict[str, Any] | None:
+        """Return cached {body, hasEvents, ...} for one session JSON file."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        fingerprint = (stat.st_mtime_ns, stat.st_size)
+        key = str(path)
+        cached = self._search_doc_cache.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(doc, dict):
+            return None
+        events = doc.get("events")
+        has_events = isinstance(events, list) and bool(events)
+        info = {
+            "body": session_body(events) if has_events else "",
+            "hasEvents": has_events,
+            "fidelity": doc.get("fidelity"),
+            "cachedAt": doc.get("cachedAt"),
+            "canonicalSessionId": doc.get("canonicalSessionId"),
+        }
+        self._search_doc_cache[key] = (fingerprint, info)
+        return info
+
+    def preload_search_bodies(self, agents: Iterable[str] | None = None) -> int:
+        """Load all cached session bodies into this process's cache.
+
+        Called once in each recall worker at pool start; subsequent requests
+        only stat files and reuse the parsed body text. Updated files are
+        re-read because the cache is keyed by mtime_ns+size.
+        """
+        wanted = [a for a in (agents if agents is not None else AGENT_IDS) if a in AGENT_IDS]
+        loaded = 0
+        for agent in wanted:
+            directory = self.agent_dir(agent) / "sessions"
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.json")):
+                if self._read_search_doc(path) is not None:
+                    loaded += 1
+        return loaded
 
     def read_cached(self, agent: str, session_id: str) -> dict[str, Any] | None:
         """Read a cached body WITHOUT touching the agent's source storage."""
@@ -1265,6 +1317,11 @@ class LocalDatabase:
         """
         q = (query or "").strip()
         terms = [t for t in q.lower().split() if t]
+        # Repeated query terms are common in long pasted prompts. Counting the
+        # same term 100+ times per candidate dominated recall latency (D05);
+        # compute the legacy fields on unique terms but keep the old weighted
+        # sum over the original term list so scores stay compatible.
+        unique_terms = list(dict.fromkeys(terms))
         tokens = tokenize_query(q)
         wanted = [a for a in (agents if agents is not None else AGENT_IDS) if a in AGENT_IDS]
         cap = max(1, min(int(limit or 20), 100))
@@ -1310,13 +1367,10 @@ class LocalDatabase:
                         agent = str(candidate["agent"])
                         session_id = str(candidate["sessionId"])
                         path = self.agent_dir(agent) / "sessions" / f"{session_id}.json"
-                        try:
-                            doc = json.loads(path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
+                        info = self._read_search_doc(path)
+                        if info is None:
                             continue
-                        if not isinstance(doc, dict):
-                            continue
-                        body = session_body(doc.get("events"))
+                        body = info.get("body") or ""
                         if not body:
                             continue
                         rec = meta.get((agent, session_id))
@@ -1337,11 +1391,11 @@ class LocalDatabase:
                             "body": body,
                             "title": title,
                             "workspace": workspace,
-                            "fidelity": doc.get("fidelity"),
-                            "cachedAt": doc.get("cachedAt"),
+                            "fidelity": info.get("fidelity"),
+                            "cachedAt": info.get("cachedAt"),
                             "updatedAt": ((rec.updated_at if rec is not None else None)
                                           or candidate.get("updatedAt")
-                                          or doc.get("cachedAt")),
+                                          or info.get("cachedAt")),
                         })
             if not used_index:
                 for agent in wanted:
@@ -1349,22 +1403,18 @@ class LocalDatabase:
                     if not directory.is_dir():
                         continue
                     for path in sorted(directory.glob("*.json")):
-                        try:
-                            doc = json.loads(path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
+                        info = self._read_search_doc(path)
+                        if info is None:
                             continue
-                        if not isinstance(doc, dict):
-                            continue
-                        events = doc.get("events")
-                        if not isinstance(events, list) or not events:
+                        if not info.get("hasEvents"):
                             without_body += 1
                             continue
                         scanned += 1
-                        session_id = str(doc.get("canonicalSessionId") or path.stem)
+                        session_id = str(info.get("canonicalSessionId") or path.stem)
                         rec = meta.get((agent, session_id))
                         title = (rec.title if rec is not None else None) or ""
                         workspace = (rec.workspace if rec is not None else None) or ""
-                        body = session_body(events)
+                        body = info.get("body") or ""
                         documents.append({
                             "key": (agent, session_id),
                             "agent": agent,
@@ -1372,12 +1422,23 @@ class LocalDatabase:
                             "body": body,
                             "title": title,
                             "workspace": workspace,
-                            "fidelity": doc.get("fidelity"),
-                            "cachedAt": doc.get("cachedAt"),
+                            "fidelity": info.get("fidelity"),
+                            "cachedAt": info.get("cachedAt"),
                             "updatedAt": ((rec.updated_at if rec is not None else None)
-                                          or doc.get("cachedAt")),
+                                          or info.get("cachedAt")),
                         })
-            for row in rank_documents(q, documents)[:cap]:
+            global_df: dict[str, int] | None = None
+            corpus_size: int | None = None
+            if used_index:
+                try:
+                    freq = token_document_frequency(self.root, tokens)
+                except Exception:
+                    freq = None
+                if freq:
+                    global_df = {str(k): int(v) for k, v in (freq.get("df") or {}).items()}
+                    corpus_size = int(freq.get("documents") or 0) or None
+            for row in rank_documents(
+                    q, documents, token_df=global_df, corpus_size=corpus_size)[:cap]:
                 item = row["doc"]
                 body = item["body"]
                 low = body.lower()
@@ -1385,12 +1446,13 @@ class LocalDatabase:
                 workspace = item["workspace"]
                 low_meta = (title + "\n" + workspace).lower()
                 # Legacy fields keep their pre-RRF semantics for compatibility.
-                counts = {term: low.count(term) for term in terms}
-                title_hits = {term: low_meta.count(term) for term in terms}
-                legacy_score = sum(counts.values()) + 10 * sum(title_hits.values())
+                counts = {term: low.count(term) for term in unique_terms}
+                title_hits = {term: low_meta.count(term) for term in unique_terms}
+                legacy_score = (sum(counts[term] for term in terms)
+                                + 10 * sum(title_hits[term] for term in terms))
                 snippets: list[str] = []
                 seen_snippets: set[str] = set()
-                for token in [*tokens, *terms]:
+                for token in [*tokens, *unique_terms]:
                     pos = low.find(token)
                     if pos < 0:
                         continue
@@ -1410,10 +1472,14 @@ class LocalDatabase:
                     "workspace": workspace or None,
                     "fidelity": item["fidelity"],
                     "cachedAt": item["cachedAt"],
+                    "updatedAt": item["updatedAt"],
                     "score": legacy_score,
-                    "matches": {t: counts[t] + title_hits[t] for t in terms},
+                    "matches": {t: counts[t] + title_hits[t] for t in unique_terms},
                     "snippets": snippets[:4],
                     "rankScore": row["rankScore"],
+                    "matchedTokens": row.get("matchedTokens", []),
+                    "informativeMatchedTokens": row.get("informativeMatchedTokens", []),
+                    "queryTokenCount": row.get("queryTokenCount", len(tokens)),
                     "channels": row["channels"],
                     "ranking": row["ranking"],
                 })

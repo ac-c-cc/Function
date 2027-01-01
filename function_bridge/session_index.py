@@ -479,12 +479,28 @@ def enumerate_workbuddy_cloud(cloud_dir: Path) -> list[SessionRecord]:
 
 # ---- DSH adapter (bespoke: zstd + projection) -------------------------------
 
+def _dsh_projection_is_blank(rows: dict[str, Any]) -> bool:
+    """True for a never-started DSH draft projection.
+
+    DSH persists a projection with ``sessionListMetadata.blank=true`` for
+    empty "New Session" shells. They have no title, prompt, token usage or
+    session log; counting them as unreadable sessions invents phantoms.
+    """
+    metadata = rows.get("sessionListMetadata")
+    if isinstance(metadata, dict):
+        val = metadata.get("val")
+        if isinstance(val, dict) and val.get("blank") is True:
+            return True
+    return False
+
+
 def enumerate_dsh(home: Path) -> list[SessionRecord]:
     """Enumerate DSH projections; never decompress a log during scanning.
 
-    ``home`` may be either the DSH home (~/.dsh) or the user home; the latter
-    is detected so a single ``SessionIndex(home=Path.home())`` works for all
-    adapters.
+    Blank draft projections (``sessionListMetadata.blank=true``) are not
+    counted as sessions. ``home`` may be either the DSH home (~/.dsh) or the
+    user home; the latter is detected so a single
+    ``SessionIndex(home=Path.home())`` works for all adapters.
     """
     dsh_home = home / ".dsh" if (home / ".dsh").is_dir() else home
     sessions = dsh_home / "sessions"
@@ -499,6 +515,10 @@ def enumerate_dsh(home: Path) -> list[SessionRecord]:
         record = doc.get("record") if isinstance(doc, dict) else None
         rows = record.get("rows") if isinstance(record, dict) else None
         if not isinstance(rows, dict):
+            continue
+        if _dsh_projection_is_blank(rows):
+            # A DSH draft projection is not a session: omit it instead of
+            # emitting a bogus metadata/unreadable record.
             continue
         raw_id = path.stem
         if not id_matches("dsh", raw_id):
